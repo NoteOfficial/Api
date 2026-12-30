@@ -1,0 +1,30 @@
+<resources>
+    <string name="app_name">FluxFetch</string>
+    <string name="edition_label">TK Fetch Pro</string>
+    <string name="app_tagline">One link. Every format. Zero clutter.</string>
+    <string name="brand_creator">TK OFFICIAL / Mr TK</string>
+    <string name="support_email">tkofficial68@gmail.com</string>
+    <string name="support_telegram">@tkParsonalChatBot</string>
+    <string name="ownership_notice">Only download media you own or have explicit permission to download.</string>
+
+    <string name="nav_home">Home</string>
+    <string name="nav_queue">Queue</string>
+    <string name="nav_library">Library</string>
+    <string name="nav_vault">Vault</string>
+
+    <string name="notif_channel_id">fluxfetch_downloads</string>
+    <string name="notif_channel_name">Active Downloads</string>
+    <string name="notif_channel_desc">Shows live progress, speed, and controls for active media downloads.</string>
+
+    <string name="action_pause">Pause</string>
+    <string name="action_resume">Resume</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_retry">Retry</string>
+    <string name="action_inspect">Inspect Link</string>
+    <string name="action_download">Download</string>
+    <string name="action_paste_clipboard">Check Clipboard</string>
+    <string name="action_clear">Clear</string>
+    <string name="action_export_log">Export Sanitized Log</string>
+    <string name="action_clean_temp">Clean Temp Files</string>
+    <string name="action_check_manifest">Check Compatibility</string>
+</resources>

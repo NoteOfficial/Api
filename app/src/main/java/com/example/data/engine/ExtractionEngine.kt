@@ -1,0 +1,716 @@
+package com.example.data.engine
+
+import android.net.Uri
+import android.webkit.MimeTypeMap
+import com.example.data.model.CompatibilityStatus
+import com.example.data.model.DownloadStatus
+import com.example.data.model.FluxErrorCode
+import com.example.data.model.MediaFormatOption
+import com.example.data.model.MediaInspectionResult
+import com.example.data.security.LogSanitizer
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import okhttp3.Interceptor
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.net.InetAddress
+import java.net.URI
+import java.util.Locale
+import java.util.concurrent.TimeUnit
+import kotlin.math.min
+
+data class EngineProgress(
+    val status: DownloadStatus,
+    val downloadedBytes: Long,
+    val totalBytes: Long,
+    val progress: Float,
+    val speedBytesPerSec: Double,
+    val etaSeconds: Int
+)
+
+data class EngineDownloadResult(
+    val file: File?,
+    val title: String,
+    val ext: String,
+    val mimeType: String,
+    val bytesWritten: Long,
+    val separateVideoFile: File? = null,
+    val separateAudioFile: File? = null
+)
+
+class FluxEngineException(
+    val code: FluxErrorCode,
+    override val message: String,
+    val sanitizedDetail: String = ""
+) : Exception(message)
+
+interface ExtractionEngine {
+    val engineName: String
+    val isChaquopyAvailable: Boolean
+    val ytDlpVersion: String
+
+    suspend fun inspect(url: String, cookieFile: File?): Result<MediaInspectionResult>
+
+    suspend fun download(
+        url: String,
+        formatId: String,
+        preferredExt: String,
+        preferredTitle: String,
+        outDir: File,
+        tempPartFile: File,
+        speedCapKbps: Int,
+        cookieFile: File?,
+        cancelFlagFile: File? = null,
+        requiresMerge: Boolean = false,
+        onProgress: suspend (EngineProgress) -> Unit
+    ): Result<EngineDownloadResult>
+
+    suspend fun checkCompatibility(manifestUrl: String): CompatibilityStatus
+}
+
+class HybridExtractionEngine(
+    private val httpClient: OkHttpClient = defaultOkHttpClient()
+) : ExtractionEngine {
+
+    private val chaquopyAvailable: Boolean by lazy {
+        runCatching {
+            Class.forName("com.chaquo.python.Python")
+            true
+        }.getOrDefault(false)
+    }
+
+    override val isChaquopyAvailable: Boolean
+        get() = chaquopyAvailable
+
+    override val engineName: String
+        get() = if (chaquopyAvailable) "Chaquopy + yt-dlp" else "Direct HTTP + MediaStore"
+
+    override val ytDlpVersion: String
+        get() = if (chaquopyAvailable) {
+            runCatching {
+                val pyClass = Class.forName("com.chaquo.python.Python")
+                val py = pyClass.getMethod("getInstance").invoke(null)
+                val mod = pyClass.getMethod("getModule", String::class.java).invoke(py, "downloader")
+                val ver = mod.javaClass.getMethod("callAttr", String::class.java, Array<Any>::class.java)
+                    .invoke(mod, "get_engine_version", emptyArray<Any>())
+                ver?.toString() ?: "unknown"
+            }.getOrDefault("unavailable")
+        } else {
+            "CI build only"
+        }
+
+    override suspend fun inspect(url: String, cookieFile: File?): Result<MediaInspectionResult> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val safeUrl = normalizeUrlForDedupe(validatePublicUrl(url))
+
+                if (chaquopyAvailable) {
+                    val json = invokeChaquopyFetchInfo(safeUrl, cookieFile)
+                    if (json != null) {
+                        val obj = JSONObject(json)
+                        if (!obj.optBoolean("ok", false)) {
+                            throw parseJsonError(obj)
+                        }
+                        return@runCatching parseInspectionJson(obj, safeUrl)
+                    } else if (!isLikelyDirectMediaUrl(safeUrl)) {
+                        throw FluxEngineException(
+                            FluxErrorCode.ENGINE_OUTDATED,
+                            "Embedded extractor bridge failed to respond for this link."
+                        )
+                    }
+                }
+
+                inspectDirectHttp(safeUrl)
+            }
+        }
+
+    override suspend fun download(
+        url: String,
+        formatId: String,
+        preferredExt: String,
+        preferredTitle: String,
+        outDir: File,
+        tempPartFile: File,
+        speedCapKbps: Int,
+        cookieFile: File?,
+        cancelFlagFile: File?,
+        requiresMerge: Boolean,
+        onProgress: suspend (EngineProgress) -> Unit
+    ): Result<EngineDownloadResult> = withContext(Dispatchers.IO) {
+        runCatching {
+            val safeUrl = normalizeUrlForDedupe(validatePublicUrl(url))
+
+            if (chaquopyAvailable && !isLikelyDirectMediaUrl(safeUrl)) {
+                val json = invokeChaquopyDownload(
+                    url = safeUrl,
+                    outDir = outDir.absolutePath,
+                    formatId = formatId,
+                    cookieFile = cookieFile,
+                    maxRateBytes = if (speedCapKbps > 0) speedCapKbps * 1024L else 0L,
+                    cancelFlagPath = cancelFlagFile?.absolutePath ?: "",
+                    requiresMerge = requiresMerge
+                ) ?: throw FluxEngineException(
+                    FluxErrorCode.ENGINE_OUTDATED,
+                    "Embedded yt-dlp bridge returned no response for this link."
+                )
+
+                val obj = JSONObject(json)
+                if (!obj.optBoolean("ok", false)) throw parseJsonError(obj)
+
+                val finalPath = obj.optString("filePath", "")
+                val videoPath = obj.optString("videoPath", "")
+                val audioPath = obj.optString("audioPath", "")
+                val ext = obj.optString("ext", preferredExt).ifBlank { "mp4" }
+                val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "video/mp4"
+
+                val finalFile = finalPath.takeIf { it.isNotBlank() }?.let { File(it) }?.takeIf { it.isFile }
+                val separateVideo = videoPath.takeIf { it.isNotBlank() }?.let { File(it) }?.takeIf { it.isFile }
+                val separateAudio = audioPath.takeIf { it.isNotBlank() }?.let { File(it) }?.takeIf { it.isFile }
+
+                if (finalFile == null && (separateVideo == null || separateAudio == null)) {
+                    throw FluxEngineException(
+                        FluxErrorCode.FORMAT_UNAVAILABLE,
+                        "Extractor finished without producing a usable media file."
+                    )
+                }
+
+                return@runCatching EngineDownloadResult(
+                    file = finalFile,
+                    title = obj.optString("title", preferredTitle),
+                    ext = ext,
+                    mimeType = mime,
+                    bytesWritten = finalFile?.length() ?: obj.optLong("bytesWritten", 0L),
+                    separateVideoFile = separateVideo,
+                    separateAudioFile = separateAudio
+                )
+            }
+
+            if (!chaquopyAvailable && !isLikelyDirectMediaUrl(safeUrl)) {
+                throw FluxEngineException(
+                    FluxErrorCode.ENGINE_OUTDATED,
+                    "This webpage requires the Chaquopy + yt-dlp CI build. Direct media URLs (.mp4, .m4a, .mp3, .webm) work directly here."
+                )
+            }
+
+            downloadDirectWithRetry(
+                url = safeUrl,
+                preferredExt = preferredExt,
+                preferredTitle = preferredTitle,
+                tempPartFile = tempPartFile,
+                speedCapKbps = speedCapKbps,
+                cancelFlagFile = cancelFlagFile,
+                onProgress = onProgress
+            )
+        }
+    }
+
+    override suspend fun checkCompatibility(manifestUrl: String): CompatibilityStatus =
+        withContext(Dispatchers.IO) {
+            val now = System.currentTimeMillis()
+            if (manifestUrl.isBlank()) {
+                return@withContext CompatibilityStatus(
+                    bundledEngine = engineName,
+                    ytDlpVersion = ytDlpVersion,
+                    lastCheckedMs = now,
+                    summary = if (chaquopyAvailable) {
+                        "Chaquopy bridge active. Add a remote compatibility manifest URL to check updates."
+                    } else {
+                        "Direct HTTP + MediaStore active. Build via GitHub Actions to bundle Chaquopy + yt-dlp."
+                    },
+                    isRemoteReachable = null
+                )
+            }
+
+            runCatching {
+                val safeUrl = validatePublicUrl(manifestUrl)
+                val req = Request.Builder().url(safeUrl).get().build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        CompatibilityStatus(
+                            bundledEngine = engineName,
+                            ytDlpVersion = ytDlpVersion,
+                            lastCheckedMs = now,
+                            summary = "Manifest server returned HTTP ${resp.code}.",
+                            isRemoteReachable = false
+                        )
+                    } else {
+                        val body = resp.body?.string().orEmpty().take(4096)
+                        val json = JSONObject(body)
+                        val minYtDlp = json.optString("minYtDlpVersion", "latest")
+                        val note = json.optString("statusNote", "Compatibility manifest reachable.")
+                        CompatibilityStatus(
+                            bundledEngine = engineName,
+                            ytDlpVersion = ytDlpVersion,
+                            lastCheckedMs = now,
+                            summary = "Target yt-dlp: $minYtDlp — ${LogSanitizer.mask(note)}",
+                            isRemoteReachable = true
+                        )
+                    }
+                }
+            }.getOrElse { err ->
+                LogSanitizer.record("W", "Manifest", "Manifest check failed: ${err.message}")
+                CompatibilityStatus(
+                    bundledEngine = engineName,
+                    ytDlpVersion = ytDlpVersion,
+                    lastCheckedMs = now,
+                    summary = "Could not reach manifest URL (offline or invalid JSON).",
+                    isRemoteReachable = false
+                )
+            }
+        }
+
+    private fun inspectDirectHttp(safeUrl: String): MediaInspectionResult {
+        val uri = Uri.parse(safeUrl)
+        val host = uri.host ?: "Web"
+
+        val headResponse = try {
+            httpClient.newCall(Request.Builder().url(safeUrl).head().build()).execute()
+        } catch (io: IOException) {
+            throw FluxEngineException(
+                FluxErrorCode.NETWORK_DROP,
+                "Could not connect to $host.",
+                LogSanitizer.mask(io.message.orEmpty())
+            )
+        }
+
+        // Some CDNs return 405 Method Not Allowed for HEAD — fall back to a 1-byte Range GET
+        val finalResponse = if (headResponse.code == 405) {
+            headResponse.close()
+            try {
+                httpClient.newCall(
+                    Request.Builder().url(safeUrl).addHeader("Range", "bytes=0-0").get().build()
+                ).execute()
+            } catch (io: IOException) {
+                throw FluxEngineException(
+                    FluxErrorCode.NETWORK_DROP,
+                    "Could not connect to $host.",
+                    LogSanitizer.mask(io.message.orEmpty())
+                )
+            }
+        } else {
+            headResponse
+        }
+
+        finalResponse.use { resp ->
+            val contentType = resp.header("Content-Type")?.substringBefore(';')?.trim()?.lowercase().orEmpty()
+            val contentRangeTotal = resp.header("Content-Range")?.substringAfterLast('/')?.toLongOrNull()
+            val contentLength = contentRangeTotal ?: resp.header("Content-Length")?.toLongOrNull() ?: 0L
+            val acceptRanges = resp.code == 206 || resp.header("Accept-Ranges")?.lowercase()?.contains("bytes") == true
+
+            when (resp.code) {
+                401, 403 -> throw FluxEngineException(
+                    FluxErrorCode.AUTH_REQUIRED,
+                    "Host denied access (HTTP ${resp.code}). Verify ownership or sign-in requirements.",
+                    "HTTP ${resp.code}"
+                )
+                429 -> throw FluxEngineException(
+                    FluxErrorCode.RATE_LIMITED,
+                    "Host rate-limited this inspection (HTTP 429).",
+                    "HTTP 429"
+                )
+                in 500..599 -> throw FluxEngineException(
+                    FluxErrorCode.NETWORK_DROP,
+                    "Server temporarily unavailable (HTTP ${resp.code}).",
+                    "HTTP ${resp.code}"
+                )
+            }
+
+            val isMediaMime = contentType.startsWith("video/") ||
+                contentType.startsWith("audio/") ||
+                contentType == "application/octet-stream"
+            val directByUrl = isLikelyDirectMediaUrl(safeUrl)
+
+            if (!resp.isSuccessful || (!isMediaMime && !directByUrl)) {
+                val lowerUrl = safeUrl.lowercase(Locale.US)
+                if (lowerUrl.contains("widevine") || lowerUrl.contains("netflix.") || lowerUrl.contains("spotify.")) {
+                    throw FluxEngineException(
+                        FluxErrorCode.DRM_PROTECTED,
+                        "Paid or DRM-protected streams cannot be downloaded.",
+                        "DRM source pattern"
+                    )
+                }
+                throw FluxEngineException(
+                    FluxErrorCode.ENGINE_OUTDATED,
+                    "This webpage requires the Chaquopy + yt-dlp CI build. Direct media URLs (.mp4, .m4a, .mp3, .webm) work directly here.",
+                    "Content-Type: ${contentType.ifBlank { "unknown" }} (HTTP ${resp.code})"
+                )
+            }
+
+            val lastSegment = uri.lastPathSegment
+                ?.substringBefore('?')
+                ?.substringAfterLast('/')
+                .orEmpty()
+            val inferredExt = MimeTypeMap.getSingleton()
+                .getExtensionFromMimeType(contentType)
+                ?: lastSegment.substringAfterLast('.', "").takeIf { it.length in 2..5 }
+                ?: if (contentType.startsWith("audio/")) "m4a" else "mp4"
+
+            val title = lastSegment
+                .substringBeforeLast('.')
+                .replace('_', ' ')
+                .replace('-', ' ')
+                .trim()
+                .ifBlank { "Media from $host" }
+
+            val isAudioOnly = contentType.startsWith("audio/") || inferredExt in setOf("mp3", "m4a", "wav", "ogg", "aac", "flac")
+            val primaryFormat = MediaFormatOption(
+                formatId = if (isAudioOnly) "direct_audio_$inferredExt" else "direct_video_$inferredExt",
+                label = buildString {
+                    append(if (isAudioOnly) "Original Audio" else "Original Video")
+                    append(" ${inferredExt.uppercase(Locale.US)}")
+                    if (acceptRanges) append(" • Resumable")
+                },
+                ext = inferredExt,
+                estimatedBytes = contentLength,
+                hasVideo = !isAudioOnly,
+                hasAudio = true,
+                requiresMerge = false
+            )
+
+            return MediaInspectionResult(
+                normalizedUrl = safeUrl,
+                title = title,
+                uploader = host,
+                sourceName = host.removePrefix("www."),
+                durationSec = 0,
+                thumbnailUrl = "",
+                mimeType = contentType.ifBlank { if (isAudioOnly) "audio/mp4" else "video/mp4" },
+                engineLabel = engineName,
+                formats = listOf(primaryFormat),
+                isDirectStream = true
+            )
+        }
+    }
+
+    private suspend fun downloadDirectWithRetry(
+        url: String,
+        preferredExt: String,
+        preferredTitle: String,
+        tempPartFile: File,
+        speedCapKbps: Int,
+        cancelFlagFile: File?,
+        onProgress: suspend (EngineProgress) -> Unit
+    ): EngineDownloadResult {
+        var attempt = 0
+        val maxAttempts = 3
+        while (true) {
+            try {
+                return downloadDirectStream(url, preferredExt, preferredTitle, tempPartFile, speedCapKbps, cancelFlagFile, onProgress)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (fe: FluxEngineException) {
+                if (!fe.code.retryable || attempt >= maxAttempts - 1) throw fe
+                attempt++
+                val backoffMs = (1000L * (1 shl attempt)).coerceAtMost(8000L)
+                LogSanitizer.record("W", "Retry", "Transient ${fe.code.name}; backoff ${backoffMs}ms (attempt $attempt/$maxAttempts)")
+                delay(backoffMs)
+            } catch (io: IOException) {
+                if (attempt >= maxAttempts - 1) {
+                    throw FluxEngineException(
+                        FluxErrorCode.NETWORK_DROP,
+                        "Network connection dropped after $maxAttempts attempts.",
+                        LogSanitizer.mask(io.message.orEmpty())
+                    )
+                }
+                attempt++
+                val backoffMs = (1000L * (1 shl attempt)).coerceAtMost(8000L)
+                LogSanitizer.record("W", "Retry", "Network drop; backoff ${backoffMs}ms (attempt $attempt/$maxAttempts)")
+                delay(backoffMs)
+            }
+        }
+    }
+
+    private suspend fun downloadDirectStream(
+        url: String,
+        preferredExt: String,
+        preferredTitle: String,
+        tempPartFile: File,
+        speedCapKbps: Int,
+        cancelFlagFile: File?,
+        onProgress: suspend (EngineProgress) -> Unit
+    ): EngineDownloadResult {
+        tempPartFile.parentFile?.mkdirs()
+        val existingBytes = if (tempPartFile.exists()) tempPartFile.length() else 0L
+
+        val reqBuilder = Request.Builder().url(url).get()
+        if (existingBytes > 0L) {
+            reqBuilder.addHeader("Range", "bytes=$existingBytes-")
+        }
+
+        val call = httpClient.newCall(reqBuilder.build())
+        call.execute().use { resp ->
+            when (resp.code) {
+                401, 403 -> throw FluxEngineException(FluxErrorCode.AUTH_REQUIRED, "Access denied (HTTP ${resp.code}).")
+                404, 410 -> throw FluxEngineException(FluxErrorCode.FORMAT_UNAVAILABLE, "Media resource no longer exists (HTTP ${resp.code}).")
+                429 -> throw FluxEngineException(FluxErrorCode.RATE_LIMITED, "Rate limited by host (HTTP 429).")
+                in 500..599 -> throw FluxEngineException(FluxErrorCode.NETWORK_DROP, "Server error (HTTP ${resp.code}).")
+            }
+
+            if (resp.code == 416 && existingBytes > 0L) {
+                val finalFile = finalizePartFile(tempPartFile, preferredExt)
+                val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(preferredExt) ?: "video/mp4"
+                return EngineDownloadResult(finalFile, preferredTitle, preferredExt, mime, finalFile.length())
+            }
+
+            if (!resp.isSuccessful) {
+                throw FluxEngineException(FluxErrorCode.NETWORK_DROP, "Download failed (HTTP ${resp.code}).")
+            }
+
+            val isPartial = resp.code == 206
+            val startOffset = if (isPartial) existingBytes else 0L
+            val body = resp.body ?: throw FluxEngineException(FluxErrorCode.NETWORK_DROP, "Empty server response.")
+            val remainingLength = body.contentLength()
+            val totalBytes = if (remainingLength > 0L) startOffset + remainingLength else 0L
+            val contentType = body.contentType()?.toString()?.substringBefore(';')?.trim().orEmpty()
+
+            var downloaded = startOffset
+            var windowBytes = 0L
+            var windowStartNs = System.nanoTime()
+            var lastEmitNs = 0L
+            val capBytesPerSec = if (speedCapKbps > 0) speedCapKbps * 1024L else 0L
+            val buffer = ByteArray(32 * 1024)
+
+            FileOutputStream(tempPartFile, isPartial).use { out ->
+                body.byteStream().use { input ->
+                    while (true) {
+                        if (cancelFlagFile?.exists() == true) {
+                            throw CancellationException("Cancelled via flag file")
+                        }
+                        val read = input.read(buffer)
+                        if (read == -1) break
+                        out.write(buffer, 0, read)
+                        downloaded += read
+                        windowBytes += read
+
+                        val nowNs = System.nanoTime()
+                        if (capBytesPerSec > 0L) {
+                            val elapsedMs = (nowNs - windowStartNs) / 1_000_000L
+                            val expectedMs = (windowBytes * 1000L) / capBytesPerSec
+                            if (expectedMs > elapsedMs) {
+                                delay(min(expectedMs - elapsedMs, 250L))
+                            }
+                        }
+
+                        if (nowNs - lastEmitNs >= 250_000_000L) {
+                            val elapsedSec = ((nowNs - windowStartNs).coerceAtLeast(1_000_000L)) / 1_000_000_000.0
+                            val speed = windowBytes / elapsedSec
+                            val progress = if (totalBytes > 0L) (downloaded.toFloat() / totalBytes).coerceIn(0f, 1f) else 0f
+                            val eta = if (totalBytes > 0L && speed > 1.0) {
+                                ((totalBytes - downloaded) / speed).toInt().coerceAtLeast(0)
+                            } else -1
+                            onProgress(
+                                EngineProgress(
+                                    status = DownloadStatus.DOWNLOADING,
+                                    downloadedBytes = downloaded,
+                                    totalBytes = totalBytes,
+                                    progress = progress,
+                                    speedBytesPerSec = speed,
+                                    etaSeconds = eta
+                                )
+                            )
+                            lastEmitNs = nowNs
+                            if (elapsedSec >= 1.5) {
+                                windowBytes = 0L
+                                windowStartNs = nowNs
+                            }
+                        }
+                    }
+                }
+            }
+
+            val finalFile = finalizePartFile(tempPartFile, preferredExt)
+            val resolvedMime = contentType.ifBlank {
+                MimeTypeMap.getSingleton().getMimeTypeFromExtension(preferredExt) ?: "video/mp4"
+            }
+            return EngineDownloadResult(
+                file = finalFile,
+                title = preferredTitle,
+                ext = preferredExt,
+                mimeType = resolvedMime,
+                bytesWritten = finalFile.length()
+            )
+        }
+    }
+
+    private fun finalizePartFile(partFile: File, ext: String): File {
+        val baseName = partFile.name.removeSuffix(".part")
+        val target = File(partFile.parentFile, "$baseName.$ext")
+        if (target.exists()) target.delete()
+        if (!partFile.renameTo(target)) {
+            partFile.copyTo(target, overwrite = true)
+            partFile.delete()
+        }
+        return target
+    }
+
+    private fun invokeChaquopyFetchInfo(url: String, cookieFile: File?): String? {
+        return runCatching {
+            val pyClass = Class.forName("com.chaquo.python.Python")
+            val py = pyClass.getMethod("getInstance").invoke(null)
+            val mod = pyClass.getMethod("getModule", String::class.java).invoke(py, "downloader")
+            val result = mod.javaClass.getMethod("callAttr", String::class.java, Array<Any>::class.java)
+                .invoke(mod, "fetch_info", arrayOf<Any>(url, cookieFile?.absolutePath ?: ""))
+            result?.toString()
+        }.onFailure {
+            LogSanitizer.record("W", "Chaquopy", "fetch_info failed: ${LogSanitizer.mask(it.message.orEmpty())}")
+        }.getOrNull()
+    }
+
+    private fun invokeChaquopyDownload(
+        url: String,
+        outDir: String,
+        formatId: String,
+        cookieFile: File?,
+        maxRateBytes: Long,
+        cancelFlagPath: String,
+        requiresMerge: Boolean
+    ): String? {
+        return runCatching {
+            val pyClass = Class.forName("com.chaquo.python.Python")
+            val py = pyClass.getMethod("getInstance").invoke(null)
+            val mod = pyClass.getMethod("getModule", String::class.java).invoke(py, "downloader")
+            // Matches downloader.py signature: (url, out_dir, format_id, callback, cookie_file, max_rate_bytes, cancel_flag_path, requires_merge)
+            val args = arrayOf<Any>(
+                url,
+                outDir,
+                formatId,
+                "",
+                cookieFile?.absolutePath ?: "",
+                maxRateBytes,
+                cancelFlagPath,
+                requiresMerge
+            )
+            val result = mod.javaClass.getMethod("callAttr", String::class.java, Array<Any>::class.java)
+                .invoke(mod, "download_media", args)
+            result?.toString()
+        }.onFailure {
+            LogSanitizer.record("W", "Chaquopy", "download_media failed: ${LogSanitizer.mask(it.message.orEmpty())}")
+        }.getOrNull()
+    }
+
+    private fun parseInspectionJson(obj: JSONObject, fallbackUrl: String): MediaInspectionResult {
+        val formatsArray = obj.optJSONArray("formats")
+        val formats = mutableListOf<MediaFormatOption>()
+        if (formatsArray != null) {
+            for (i in 0 until formatsArray.length()) {
+                val f = formatsArray.getJSONObject(i)
+                formats.add(
+                    MediaFormatOption(
+                        formatId = f.optString("formatId"),
+                        label = f.optString("label"),
+                        ext = f.optString("ext", "mp4"),
+                        height = f.optInt("height", 0),
+                        bitrateKbps = f.optInt("bitrateKbps", 0),
+                        estimatedBytes = f.optLong("estimatedBytes", 0L),
+                        hasVideo = f.optBoolean("hasVideo", true),
+                        hasAudio = f.optBoolean("hasAudio", true),
+                        requiresMerge = f.optBoolean("requiresMerge", false)
+                    )
+                )
+            }
+        }
+        return MediaInspectionResult(
+            normalizedUrl = obj.optString("url", fallbackUrl),
+            title = obj.optString("title", "Untitled Media"),
+            uploader = obj.optString("uploader", "Unknown"),
+            sourceName = obj.optString("sourceName", "Web"),
+            durationSec = obj.optInt("durationSec", 0),
+            thumbnailUrl = obj.optString("thumbnailUrl", ""),
+            mimeType = "video/mp4",
+            engineLabel = "Chaquopy + yt-dlp ${obj.optString("engineVersion", "")}".trim(),
+            formats = formats,
+            isDirectStream = false
+        )
+    }
+
+    private fun parseJsonError(obj: JSONObject): FluxEngineException {
+        val rawCode = obj.optString("errorCode", FluxErrorCode.NETWORK_DROP.name)
+        val code = runCatching { FluxErrorCode.valueOf(rawCode) }.getOrDefault(FluxErrorCode.NETWORK_DROP)
+        return FluxEngineException(
+            code = code,
+            message = obj.optString("message", code.guidance),
+            sanitizedDetail = LogSanitizer.mask(obj.optString("sanitizedDetail", ""))
+        )
+    }
+
+    private fun isLikelyDirectMediaUrl(url: String): Boolean {
+        val path = url.substringBefore('?').substringBefore('#').lowercase(Locale.US)
+        return DIRECT_EXTENSIONS.any { path.endsWith(".$it") }
+    }
+
+    companion object {
+        private val DIRECT_EXTENSIONS = setOf("mp4", "m4v", "mov", "webm", "mkv", "mp3", "m4a", "aac", "ogg", "wav", "flac")
+
+        /**
+         * Normalizes URL casing, removes #fragment, and trims trailing root slashes for accurate deduplication.
+         */
+        fun normalizeUrlForDedupe(raw: String): String {
+            val trimmed = raw.trim().substringBefore('#')
+            val uri = runCatching { URI(trimmed) }.getOrNull() ?: return trimmed
+            val scheme = uri.scheme?.lowercase(Locale.US) ?: return trimmed
+            val host = uri.host?.lowercase(Locale.US) ?: return trimmed
+            val portPart = if (uri.port != -1 && !(scheme == "http" && uri.port == 80) && !(scheme == "https" && uri.port == 443)) {
+                ":${uri.port}"
+            } else ""
+            val path = uri.rawPath.orEmpty().ifEmpty { "/" }.let { if (it.length > 1) it.trimEnd('/') else it }
+            val query = uri.rawQuery?.let { "?$it" }.orEmpty()
+            return "$scheme://$host$portPart$path$query"
+        }
+
+        /**
+         * Restricts schemes to http/https and blocks loopback, private LAN, link-local, and unspecified hosts.
+         */
+        fun validatePublicUrl(raw: String): String {
+            val trimmed = raw.trim()
+            val parsed = runCatching { URI(trimmed) }.getOrNull()
+                ?: throw FluxEngineException(FluxErrorCode.INVALID_URL, "Enter a valid http:// or https:// URL.")
+            val scheme = parsed.scheme?.lowercase(Locale.US).orEmpty()
+            val host = parsed.host?.lowercase(Locale.US).orEmpty()
+            if (scheme !in setOf("http", "https") || host.isBlank()) {
+                throw FluxEngineException(FluxErrorCode.INVALID_URL, "Only public http:// and https:// links are allowed.")
+            }
+            if (host == "localhost" || host == "localhost.localdomain" || host == "0.0.0.0") {
+                throw FluxEngineException(FluxErrorCode.INVALID_URL, "Localhost targets are blocked.")
+            }
+            runCatching { InetAddress.getAllByName(host) }.getOrNull()?.forEach { addr ->
+                if (addr.isLoopbackAddress || addr.isLinkLocalAddress || addr.isSiteLocalAddress || addr.isAnyLocalAddress) {
+                    throw FluxEngineException(FluxErrorCode.INVALID_URL, "Private or loopback addresses are blocked.")
+                }
+            }
+            return trimmed
+        }
+
+        private val ssrfRedirectInterceptor = Interceptor { chain ->
+            val request = chain.request()
+            validatePublicUrl(request.url.toString())
+            val response = chain.proceed(request)
+            if (response.isRedirect) {
+                val location = response.header("Location")
+                if (!location.isNullOrBlank()) {
+                    val resolved = request.url.resolve(location)
+                    if (resolved != null) {
+                        validatePublicUrl(resolved.toString())
+                    }
+                }
+            }
+            response
+        }
+
+        fun defaultOkHttpClient(): OkHttpClient {
+            return OkHttpClient.Builder()
+                .connectTimeout(20, TimeUnit.SECONDS)
+                .readTimeout(45, TimeUnit.SECONDS)
+                .writeTimeout(30, TimeUnit.SECONDS)
+                .followRedirects(true)
+                .followSslRedirects(true)
+                .addInterceptor(ssrfRedirectInterceptor)
+                .build()
+        }
+    }
+}

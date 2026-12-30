@@ -1,0 +1,6 @@
+{
+  "name": "FluxFetch",
+  "description": "All-in-one Android media downloader (TK Fetch Pro) with unified link intake, Room download queue, Foreground Service progress, MediaStore export, encrypted cookie vault, and Chaquopy/yt-dlp bridge.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

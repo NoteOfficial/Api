@@ -1,0 +1,41 @@
+/*
+ * Chaquopy + yt-dlp CI Integration Snippet for FluxFetch (TK Fetch Pro)
+ *
+ * Enable this plugin in your root build.gradle.kts and app/build.gradle.kts when
+ * building on a Chaquopy-compatible AGP toolchain (e.g., GitHub Actions ubuntu-latest):
+ *
+ *   // build.gradle.kts (root)
+ *   plugins {
+ *       id("com.chaquo.python") version "16.0.0" apply false
+ *   }
+ *
+ *   // app/build.gradle.kts
+ *   plugins {
+ *       id("com.chaquo.python")
+ *   }
+ *
+ *   android {
+ *       defaultConfig {
+ *           ndk {
+ *               abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+ *           }
+ *       }
+ *   }
+ *
+ *   chaquopy {
+ *       defaultConfig {
+ *           version = "3.11"
+ *           pip {
+ *               install("yt-dlp")
+ *           }
+ *       }
+ *   }
+ *
+ * Once bundled, FluxFetch's HybridExtractionEngine automatically detects
+ * `com.chaquo.python.Python` via reflection and routes site extraction through
+ * `app/src/main/python/downloader.py`.
+ *
+ * For muxing non-MP4/AAC codecs (e.g., VP9/Opus/MKV) on CI builds, bundle a maintained
+ * FFmpeg binary or JNI wrapper inside your release pipeline alongside the native
+ * Android MediaExtractor + MediaMuxer processor already included in this repo.
+ */
