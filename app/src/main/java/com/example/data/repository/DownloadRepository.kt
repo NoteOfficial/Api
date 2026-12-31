@@ -186,7 +186,8 @@ class DownloadRepository(
 
         selectedItems.forEachIndexed { idx, item ->
             val canonicalUrl = HybridExtractionEngine.normalizeUrlForDedupe(item.url)
-            val formatKey = if (item.isVideo) "direct_url::${item.url}" else "img_${item.id}"
+            val cleanItemId = if (item.id.startsWith("img_")) item.id else "img_${item.id}"
+            val formatKey = if (item.isVideo) "direct_url::${item.url}" else cleanItemId
             val existing = dao.findActiveDuplicate(canonicalUrl, formatKey)
             if (existing != null) {
                 duplicates++
@@ -514,13 +515,28 @@ class DownloadRepository(
                 nowMs = System.currentTimeMillis()
             )
         } catch (e: Exception) {
-            val detail = LogSanitizer.mask(e.message ?: "Unexpected failure")
+            val rawMsg = e.message ?: "Unexpected failure"
+            val detail = LogSanitizer.mask(rawMsg)
             LogSanitizer.record("E", "Task", "Task #$taskId failed: $detail")
+            val low = rawMsg.lowercase()
+            val mappedCode = when {
+                low.contains("codec") || low.contains("mux") || low.contains("track") -> FluxErrorCode.FORMAT_UNAVAILABLE
+                low.contains("no space") || low.contains("enospc") -> FluxErrorCode.STORAGE_FULL
+                low.contains("401") || low.contains("403") -> FluxErrorCode.AUTH_REQUIRED
+                low.contains("400") || low.contains("404") || low.contains("410") -> FluxErrorCode.FORMAT_UNAVAILABLE
+                else -> FluxErrorCode.NETWORK_DROP
+            }
+            val friendlyMsg = when (mappedCode) {
+                FluxErrorCode.FORMAT_UNAVAILABLE -> "Stream format incompatible or expired ($detail). Re-inspect and pick a Ready MP4 option."
+                FluxErrorCode.STORAGE_FULL -> FluxErrorCode.STORAGE_FULL.guidance
+                FluxErrorCode.AUTH_REQUIRED -> FluxErrorCode.AUTH_REQUIRED.guidance
+                else -> "Transfer failed ($detail). Check connection and retry."
+            }
             dao.updateFailure(
                 id = taskId,
                 status = DownloadStatus.FAILED.name,
-                errorCode = FluxErrorCode.NETWORK_DROP.name,
-                errorMessage = "Transfer failed. Verify the link and free storage before retrying.",
+                errorCode = mappedCode.name,
+                errorMessage = friendlyMsg,
                 nowMs = System.currentTimeMillis()
             )
         } finally {

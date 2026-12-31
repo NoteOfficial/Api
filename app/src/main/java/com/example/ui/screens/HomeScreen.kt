@@ -703,27 +703,26 @@ private fun PreviewAndFormatCard(
                     ),
                 contentAlignment = Alignment.Center
             ) {
+                Icon(
+                    imageVector = when {
+                        !hasFormats && hasGallery -> Icons.Rounded.Image
+                        selected?.hasVideo == true -> Icons.Rounded.VideoFile
+                        else -> Icons.Rounded.AudioFile
+                    },
+                    contentDescription = null,
+                    tint = when {
+                        !hasFormats && hasGallery -> MintSignal
+                        selected?.hasVideo == true -> ElectricCyan
+                        else -> NeonIris
+                    },
+                    modifier = Modifier.size(28.dp)
+                )
                 if (info.thumbnailUrl.isNotBlank()) {
                     AsyncImage(
-                        model = info.thumbnailUrl,
+                        model = info.thumbnailUrl.replace("&amp;", "&"),
                         contentDescription = info.title,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
-                    )
-                } else {
-                    Icon(
-                        imageVector = when {
-                            !hasFormats && hasGallery -> Icons.Rounded.Image
-                            selected?.hasVideo == true -> Icons.Rounded.VideoFile
-                            else -> Icons.Rounded.AudioFile
-                        },
-                        contentDescription = null,
-                        tint = when {
-                            !hasFormats && hasGallery -> MintSignal
-                            selected?.hasVideo == true -> ElectricCyan
-                            else -> NeonIris
-                        },
-                        modifier = Modifier.size(28.dp)
                     )
                 }
             }

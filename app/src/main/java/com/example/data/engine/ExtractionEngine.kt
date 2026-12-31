@@ -173,11 +173,12 @@ class HybridExtractionEngine(
             val safeUrl = normalizeUrlForDedupe(validatePublicUrl(url))
 
             val isDirectOverride = formatId.startsWith("direct_url::")
-            val effectiveUrl = if (isDirectOverride) {
-                normalizeUrlForDedupe(validatePublicUrl(formatId.removePrefix("direct_url::")))
+            val rawEffective = if (isDirectOverride) {
+                formatId.removePrefix("direct_url::")
             } else {
                 safeUrl
-            }
+            }.replace("&amp;", "&").trim()
+            val effectiveUrl = normalizeUrlForDedupe(validatePublicUrl(rawEffective))
             val isDirectImage = formatId.startsWith("img_") || isLikelyDirectImageUrl(effectiveUrl)
 
             if (!isDirectOverride && !isDirectImage && !isLikelyDirectMediaUrl(effectiveUrl) && ensurePythonStarted()) {
@@ -474,6 +475,12 @@ class HybridExtractionEngine(
         }
     }
 
+    private enum class CdnHeaderProfile {
+        BROWSER_WITH_REFERER,
+        DESKTOP_NO_REFERER,
+        CRAWLER_SOCIAL
+    }
+
     private suspend fun downloadDirectWithRetry(
         url: String,
         preferredExt: String,
@@ -484,33 +491,74 @@ class HybridExtractionEngine(
         cancelFlagFile: File?,
         onProgress: suspend (EngineProgress) -> Unit
     ): EngineDownloadResult {
-        var attempt = 0
-        val maxAttempts = 3
-        while (true) {
+        val isSocialCdn = url.lowercase(Locale.US).let {
+            it.contains("fbcdn") || it.contains("fbsbx") || it.contains("facebook") ||
+                it.contains("instagram") || it.contains("cdninstagram") || it.contains("tiktokcdn")
+        }
+        val profiles = buildList {
+            add(CdnHeaderProfile.BROWSER_WITH_REFERER)
+            add(CdnHeaderProfile.DESKTOP_NO_REFERER)
+            if (isSocialCdn) add(CdnHeaderProfile.CRAWLER_SOCIAL)
+        }
+
+        var lastError: FluxEngineException? = null
+        for ((idx, profile) in profiles.withIndex()) {
             try {
-                return downloadDirectStream(url, preferredExt, preferredTitle, tempPartFile, speedCapKbps, cookieFile, cancelFlagFile, onProgress)
+                return downloadDirectStream(
+                    url = url,
+                    preferredExt = preferredExt,
+                    preferredTitle = preferredTitle,
+                    tempPartFile = tempPartFile,
+                    speedCapKbps = speedCapKbps,
+                    cookieFile = cookieFile,
+                    cancelFlagFile = cancelFlagFile,
+                    headerProfile = profile,
+                    onProgress = onProgress
+                )
             } catch (ce: CancellationException) {
                 throw ce
             } catch (fe: FluxEngineException) {
-                if (!fe.code.retryable || attempt >= maxAttempts - 1) throw fe
-                attempt++
-                val backoffMs = (1000L * (1 shl attempt)).coerceAtMost(8000L)
-                LogSanitizer.record("W", "Retry", "Transient ${fe.code.name}; backoff ${backoffMs}ms (attempt $attempt/$maxAttempts)")
-                delay(backoffMs)
-            } catch (io: IOException) {
-                if (attempt >= maxAttempts - 1) {
-                    throw FluxEngineException(
-                        FluxErrorCode.NETWORK_DROP,
-                        "Network connection dropped after $maxAttempts attempts.",
-                        LogSanitizer.mask(io.message.orEmpty())
-                    )
+                lastError = fe
+                val isHeaderRejected = fe.sanitizedDetail.contains("400") ||
+                    fe.sanitizedDetail.contains("403") ||
+                    fe.sanitizedDetail.contains("416") ||
+                    fe.message.contains("400") ||
+                    fe.message.contains("403")
+                if (isHeaderRejected) {
+                    if (tempPartFile.exists()) runCatching { tempPartFile.delete() }
+                    LogSanitizer.record("W", "CDN", "Profile ${profile.name} rejected (${fe.message}); trying fallback profile.")
+                    continue
                 }
-                attempt++
-                val backoffMs = (1000L * (1 shl attempt)).coerceAtMost(8000L)
-                LogSanitizer.record("W", "Retry", "Network drop; backoff ${backoffMs}ms (attempt $attempt/$maxAttempts)")
-                delay(backoffMs)
+                if (!fe.code.retryable || idx >= profiles.lastIndex) break
+                delay((1000L * (1 shl idx)).coerceAtMost(4000L))
+            } catch (io: IOException) {
+                lastError = FluxEngineException(
+                    FluxErrorCode.NETWORK_DROP,
+                    "Network connection dropped while downloading.",
+                    LogSanitizer.mask(io.message.orEmpty())
+                )
+                if (idx >= profiles.lastIndex) break
+                delay((1000L * (1 shl idx)).coerceAtMost(4000L))
             }
         }
+
+        // Final fallback via Python urllib multi-profile binary downloader (handles lookaside.fbsbx & strict fbcdn edges)
+        if (ensurePythonStarted() && (isLikelyDirectImageUrl(url) || preferredExt.lowercase(Locale.US) in DIRECT_IMAGE_EXTENSIONS)) {
+            val pyJson = invokeChaquopyImageFallback(url, tempPartFile.absolutePath, inferCdnReferer(url).orEmpty(), cookieFile)
+            if (pyJson != null) {
+                val obj = JSONObject(pyJson)
+                if (obj.optBoolean("ok", false)) {
+                    val resolvedExt = obj.optString("ext", preferredExt).ifBlank { "jpg" }
+                    val finalFile = finalizePartFile(tempPartFile, resolvedExt)
+                    val mime = obj.optString("contentType", "image/jpeg").ifBlank { "image/jpeg" }
+                    val bytes = finalFile.length()
+                    onProgress(EngineProgress(DownloadStatus.EXPORTING, bytes, bytes, 0.99f, 0.0, 0))
+                    return EngineDownloadResult(finalFile, preferredTitle, resolvedExt, mime, bytes)
+                }
+            }
+        }
+
+        throw lastError ?: FluxEngineException(FluxErrorCode.NETWORK_DROP, "Download failed across all CDN strategies.")
     }
 
     private suspend fun downloadDirectStream(
@@ -521,19 +569,33 @@ class HybridExtractionEngine(
         speedCapKbps: Int,
         cookieFile: File?,
         cancelFlagFile: File?,
+        headerProfile: CdnHeaderProfile,
         onProgress: suspend (EngineProgress) -> Unit
     ): EngineDownloadResult {
         tempPartFile.parentFile?.mkdirs()
-        val existingBytes = if (tempPartFile.exists()) tempPartFile.length() else 0L
+        val isImageTarget = isLikelyDirectImageUrl(url) || preferredExt.lowercase(Locale.US) in DIRECT_IMAGE_EXTENSIONS
+        val existingBytes = if (!isImageTarget && tempPartFile.exists()) tempPartFile.length() else 0L
+
+        val ua = when (headerProfile) {
+            CdnHeaderProfile.BROWSER_WITH_REFERER -> MOBILE_USER_AGENT
+            CdnHeaderProfile.DESKTOP_NO_REFERER -> DESKTOP_USER_AGENT
+            CdnHeaderProfile.CRAWLER_SOCIAL -> CRAWLER_USER_AGENT
+        }
+        val acceptHeader = if (isImageTarget) {
+            "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"
+        } else {
+            "*/*"
+        }
 
         val reqBuilder = Request.Builder()
             .url(url)
-            .header(
-                "User-Agent",
-                "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36"
-            )
+            .header("User-Agent", ua)
+            .header("Accept", acceptHeader)
+            .header("Accept-Language", "en-US,en;q=0.9")
             .get()
-        inferCdnReferer(url)?.let { reqBuilder.header("Referer", it) }
+        if (headerProfile == CdnHeaderProfile.BROWSER_WITH_REFERER) {
+            inferCdnReferer(url)?.let { reqBuilder.header("Referer", it) }
+        }
         attachScopedCookies(reqBuilder, url, cookieFile)
         if (existingBytes > 0L) {
             reqBuilder.addHeader("Range", "bytes=$existingBytes-")
@@ -542,10 +604,11 @@ class HybridExtractionEngine(
         val call = httpClient.newCall(reqBuilder.build())
         call.execute().use { resp ->
             when (resp.code) {
-                401, 403 -> throw FluxEngineException(FluxErrorCode.AUTH_REQUIRED, "Access denied (HTTP ${resp.code}).")
-                404, 410 -> throw FluxEngineException(FluxErrorCode.FORMAT_UNAVAILABLE, "Media resource no longer exists (HTTP ${resp.code}).")
-                429 -> throw FluxEngineException(FluxErrorCode.RATE_LIMITED, "Rate limited by host (HTTP 429).")
-                in 500..599 -> throw FluxEngineException(FluxErrorCode.NETWORK_DROP, "Server error (HTTP ${resp.code}).")
+                400 -> throw FluxEngineException(FluxErrorCode.FORMAT_UNAVAILABLE, "CDN rejected request (HTTP 400).", "HTTP 400")
+                401, 403 -> throw FluxEngineException(FluxErrorCode.AUTH_REQUIRED, "Access denied (HTTP ${resp.code}).", "HTTP ${resp.code}")
+                404, 410 -> throw FluxEngineException(FluxErrorCode.FORMAT_UNAVAILABLE, "Media resource no longer exists (HTTP ${resp.code}).", "HTTP ${resp.code}")
+                429 -> throw FluxEngineException(FluxErrorCode.RATE_LIMITED, "Rate limited by host (HTTP 429).", "HTTP 429")
+                in 500..599 -> throw FluxEngineException(FluxErrorCode.NETWORK_DROP, "Server error (HTTP ${resp.code}).", "HTTP ${resp.code}")
             }
 
             if (resp.code == 416 && existingBytes > 0L) {
@@ -555,7 +618,7 @@ class HybridExtractionEngine(
             }
 
             if (!resp.isSuccessful) {
-                throw FluxEngineException(FluxErrorCode.NETWORK_DROP, "Download failed (HTTP ${resp.code}).")
+                throw FluxEngineException(FluxErrorCode.NETWORK_DROP, "Download failed (HTTP ${resp.code}).", "HTTP ${resp.code}")
             }
 
             val isPartial = resp.code == 206
@@ -659,6 +722,20 @@ class HybridExtractionEngine(
         }.getOrNull()
     }
 
+    private fun invokeChaquopyImageFallback(
+        url: String,
+        outPath: String,
+        referer: String,
+        cookieFile: File?
+    ): String? {
+        return runCatching {
+            val mod = Python.getInstance().getModule("downloader")
+            mod.callAttr("download_image_fallback", url, outPath, referer, cookieFile?.absolutePath ?: "").toString()
+        }.onFailure {
+            LogSanitizer.record("W", "Chaquopy", "download_image_fallback failed: ${LogSanitizer.mask(it.message.orEmpty())}")
+        }.getOrNull()
+    }
+
     private fun invokeChaquopyDownload(
         url: String,
         outDir: String,
@@ -669,15 +746,21 @@ class HybridExtractionEngine(
         requiresMerge: Boolean,
         onProgress: suspend (EngineProgress) -> Unit
     ): String? {
+        var maxDownloadedSeen = 0L
+        var maxTotalSeen = 0L
         val bridge = ChaquopyProgressBridge { jsonStr ->
             runCatching {
                 val p = JSONObject(jsonStr)
                 val stateName = p.optString("state", DownloadStatus.DOWNLOADING.name)
                 val status = runCatching { DownloadStatus.valueOf(stateName) }.getOrDefault(DownloadStatus.DOWNLOADING)
+                val emittedDl = p.optLong("downloadedBytes", 0L)
+                val emittedTotal = p.optLong("totalBytes", 0L)
+                if (emittedDl > maxDownloadedSeen) maxDownloadedSeen = emittedDl
+                if (emittedTotal > maxTotalSeen) maxTotalSeen = emittedTotal
                 val progress = EngineProgress(
                     status = status,
-                    downloadedBytes = p.optLong("downloadedBytes", 0L),
-                    totalBytes = p.optLong("totalBytes", 0L),
+                    downloadedBytes = maxDownloadedSeen,
+                    totalBytes = maxTotalSeen,
                     progress = p.optDouble("progress", 0.0).toFloat().coerceIn(0f, 1f),
                     speedBytesPerSec = p.optDouble("speedBytesPerSec", 0.0),
                     etaSeconds = p.optInt("etaSeconds", -1)
@@ -788,17 +871,29 @@ class HybridExtractionEngine(
         private val DIRECT_IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp", "gif", "avif", "bmp")
         private val DIRECT_EXTENSIONS = setOf("mp4", "m4v", "mov", "webm", "mkv", "mp3", "m4a", "aac", "ogg", "wav", "flac") + DIRECT_IMAGE_EXTENSIONS
 
+        private const val MOBILE_USER_AGENT =
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+        private const val DESKTOP_USER_AGENT =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        private const val CRAWLER_USER_AGENT =
+            "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)"
+
         fun isDirectImageExtension(ext: String): Boolean = ext.lowercase(Locale.US) in DIRECT_IMAGE_EXTENSIONS
 
-        private fun inferCdnReferer(url: String): String? {
+        fun inferCdnReferer(url: String): String? {
             val host = runCatching { URI(url).host?.lowercase(Locale.US).orEmpty() }.getOrDefault("")
             return when {
                 host.contains("cdninstagram") || host.contains("instagram") -> "https://www.instagram.com/"
-                host.contains("fbcdn") || host.contains("facebook") -> "https://www.facebook.com/"
+                host.contains("fbcdn") || host.contains("fbsbx") || host.contains("facebook") -> "https://www.facebook.com/"
                 host.contains("tiktokcdn") || host.contains("tiktok") -> "https://www.tiktok.com/"
                 host.contains("ytimg") || host.contains("youtube") -> "https://www.youtube.com/"
                 else -> null
             }
+        }
+
+        fun resolveCdnUserAgent(url: String): String {
+            val host = runCatching { URI(url).host?.lowercase(Locale.US).orEmpty() }.getOrDefault("")
+            return if (host.contains("fbsbx")) CRAWLER_USER_AGENT else DESKTOP_USER_AGENT
         }
 
         /**

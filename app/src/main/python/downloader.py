@@ -145,7 +145,7 @@ def map_error_code(error_message: str) -> Dict[str, Any]:
         user_msg = "This media is DRM-protected and cannot be downloaded."
     elif re.search(r"\b(sign in|login|private video|http error 401|http error 403|401|403|cookies?|authentication)\b", msg):
         code = ERROR_AUTH_REQUIRED
-        user_msg = "Sign-in or authorization is required. Only access media you own or have permission to save."
+        user_msg = "Sign-in or authorization is required. Connect your account in Vault & Settings."
     elif re.search(r"\b(geo[- ]?block(?:ed)?|geo[- ]?restrict(?:ed)?|not available in your country|blocked in your region)\b", msg):
         code = ERROR_GEO_BLOCKED
         user_msg = "This media is restricted in your region."
@@ -155,18 +155,18 @@ def map_error_code(error_message: str) -> Dict[str, Any]:
     elif re.search(r"\b(no space left|enospc|disk full|out of space|storage full)\b", msg):
         code = ERROR_STORAGE_FULL
         user_msg = "Not enough free storage space for download and merge."
-    elif re.search(r"\b(requested format|format (?:is )?not available|no video formats|no video in this post|there is no video)\b", msg):
+    elif re.search(r"\b(requested format|format (?:is )?not available|no video formats|no video in this post|there is no video|http error 400|http error 404|http error 410|bad request|ffmpeg is not installed|merging of multiple formats)\b", msg):
         code = ERROR_FORMAT_UNAVAILABLE
-        user_msg = "No video format found for this link; checking photos and gallery media."
+        user_msg = "This format/link expired or is unavailable. Re-inspect the link or pick a Ready MP4 format."
     elif re.search(r"\b(unsupported url|unable to extract|extractor|nsig|signature extraction|engine_outdated)\b", msg):
         code = ERROR_ENGINE_OUTDATED
         user_msg = "The site layout changed or this link requires an updated yt-dlp build."
-    elif re.search(r"\b(timed out|timeout|connection reset|network|unreachable|gaierror|ssl|eof)\b", msg):
+    elif re.search(r"\b(timed out|timeout|connection reset|network|unreachable|gaierror|ssl|eof|remote end closed|broken pipe)\b", msg):
         code = ERROR_NETWORK_DROP
         user_msg = "Network connection dropped. Retry when your connection stabilizes."
     else:
         code = ERROR_NETWORK_DROP
-        user_msg = "Unable to process this link right now."
+        user_msg = f"Download failed: {mask_sensitive(error_message)[:140]}"
 
     return {
         "errorCode": code,
@@ -207,6 +207,38 @@ def _has_ffmpeg(ffmpeg_location: Optional[str] = None) -> bool:
     return bool(shutil.which("ffmpeg"))
 
 
+def _is_muxer_friendly_codec(vcodec: str, acodec: str, ext: str) -> bool:
+    """True when Android MediaMuxer (MP4) can safely remux this stream without FFmpeg."""
+    ext_l = (ext or "").lower()
+    vc = (vcodec or "none").lower()
+    ac = (acodec or "none").lower()
+    video_ok = vc == "none" or vc.startswith(("avc", "h264", "hev", "hvc", "h265", "mp4v"))
+    audio_ok = ac == "none" or ac.startswith(("mp4a", "aac"))
+    return ext_l in ("mp4", "m4a", "m4v") and video_ok and audio_ok
+
+
+def _pick_best_thumbnail(info: Dict[str, Any]) -> str:
+    direct = str(info.get("thumbnail") or "").strip()
+    if direct.startswith("https://"):
+        return direct
+    thumbs = info.get("thumbnails") or []
+    best_url = direct
+    best_score = -1
+    for t in thumbs:
+        if not isinstance(t, dict):
+            continue
+        u = str(t.get("url") or "").strip()
+        if not u.startswith(("https://", "http://")):
+            continue
+        score = int(t.get("width") or 0) * int(t.get("height") or 0)
+        if u.startswith("https://"):
+            score += 100
+        if score >= best_score:
+            best_score = score
+            best_url = u
+    return best_url
+
+
 def _build_base_opts(
     cookie_file: Optional[str] = None,
     max_rate_bytes: Optional[int] = None,
@@ -216,14 +248,21 @@ def _build_base_opts(
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
-        "socket_timeout": DEFAULT_SOCKET_TIMEOUT_SEC,
-        "retries": 3,
-        "extractor_retries": 3,
-        "fragment_retries": 3,
+        "socket_timeout": 25,
+        "retries": 4,
+        "extractor_retries": 4,
+        "fragment_retries": 4,
         "ignoreerrors": False,
         "nocheckcertificate": False,
         "restrictfilenames": True,
         "geo_bypass": False,
+        "http_headers": {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            ),
+            "Accept-Language": "en-US,en;q=0.9",
+        },
     }
     if cookie_file and os.path.isfile(cookie_file):
         opts["cookiefile"] = cookie_file
@@ -299,9 +338,15 @@ def fetch_info(url: str, cookie_file: Optional[str] = None) -> str:
             has_video = vcodec != "none"
             has_audio = acodec != "none"
             requires_merge = has_video and not has_audio
+            muxer_friendly = _is_muxer_friendly_codec(vcodec, acodec, ext)
 
             if has_video:
-                suffix = " • Mux" if requires_merge else " • Ready"
+                if not requires_merge:
+                    suffix = " • Ready"
+                elif muxer_friendly:
+                    suffix = " • Mux"
+                else:
+                    suffix = " • HD Auto"
                 label = (f"{height}p {ext.upper()}" if height else f"Video {ext.upper()}") + suffix
             else:
                 label = f"Audio {int(abr)}kbps {ext.upper()}" if abr else f"Audio {ext.upper()}"
@@ -321,13 +366,14 @@ def fetch_info(url: str, cookie_file: Optional[str] = None) -> str:
                 "hasVideo": has_video,
                 "hasAudio": has_audio,
                 "requiresMerge": requires_merge,
+                "muxerFriendly": muxer_friendly,
             })
 
-        # Always guarantee at least one direct muxed option when a site exposes formats weirdly
-        if not formats_out or not any(f["hasVideo"] and f["hasAudio"] for f in formats_out):
+        # Always guarantee a ready-to-play auto fallback so one-tap downloads succeed even without FFmpeg
+        if not any(f["hasVideo"] and f["hasAudio"] and f["ext"] == "mp4" for f in formats_out):
             formats_out.append({
-                "formatId": "best[ext=mp4]/best",
-                "label": "Best Video MP4 • Auto",
+                "formatId": "best[ext=mp4][vcodec!=none][acodec!=none]/best[ext=mp4]/best",
+                "label": "Best Video MP4 • Ready",
                 "ext": "mp4",
                 "height": int(info.get("height") or 0),
                 "bitrateKbps": 0,
@@ -335,19 +381,26 @@ def fetch_info(url: str, cookie_file: Optional[str] = None) -> str:
                 "hasVideo": True,
                 "hasAudio": True,
                 "requiresMerge": False,
+                "muxerFriendly": True,
             })
 
-        # Sort ready-to-play combined MP4 formats first so one-tap download works without FFmpeg
-        formats_out.sort(
-            key=lambda f: (
-                2 if (f["hasVideo"] and f["hasAudio"] and f["ext"] == "mp4") else (1 if (f["hasVideo"] and f["hasAudio"]) else 0),
-                1 if f["hasVideo"] else 0,
-                f["height"],
-                f["bitrateKbps"],
-            ),
-            reverse=True,
-        )
+        # Priority: 1) Progressive MP4 Ready, 2) Progressive other, 3) Android MediaMuxer-compatible H.264/HEVC MP4, 4) Exotic codecs, 5) Audio
+        def _fmt_sort_key(f: Dict[str, Any]):
+            if f["hasVideo"] and f["hasAudio"] and f["ext"] == "mp4":
+                tier = 4
+            elif f["hasVideo"] and f["hasAudio"]:
+                tier = 3
+            elif f["hasVideo"] and f.get("muxerFriendly", False):
+                tier = 2
+            elif f["hasVideo"]:
+                tier = 1
+            else:
+                tier = 0
+            return (tier, f["height"], f["bitrateKbps"])
 
+        formats_out.sort(key=_fmt_sort_key, reverse=True)
+
+        best_thumb = _pick_best_thumbnail(info)
         gallery_items: List[Dict[str, Any]] = []
         try:
             import media_images  # type: ignore
@@ -357,10 +410,10 @@ def fetch_info(url: str, cookie_file: Optional[str] = None) -> str:
                 gallery_items = media_images.parse_youtube_thumbnails(
                     yt_id, verify_head=True, url_validator=validate_public_url
                 )
-            elif info.get("thumbnail"):
+            elif best_thumb:
                 gallery_items = [
                     media_images._make_item(
-                        str(info.get("thumbnail")),
+                        best_thumb,
                         1,
                         label="Cover / Thumbnail",
                         is_thumbnail=True,
@@ -368,11 +421,11 @@ def fetch_info(url: str, cookie_file: Optional[str] = None) -> str:
                     )
                 ]
         except Exception:
-            if info.get("thumbnail"):
+            if best_thumb:
                 gallery_items = [{
                     "id": "img_1",
-                    "url": str(info.get("thumbnail")),
-                    "previewUrl": str(info.get("thumbnail")),
+                    "url": best_thumb,
+                    "previewUrl": best_thumb,
                     "label": "Cover / Thumbnail",
                     "ext": "jpg",
                     "width": 0,
@@ -389,11 +442,11 @@ def fetch_info(url: str, cookie_file: Optional[str] = None) -> str:
             "title": sanitize_filename(info.get("title") or "Untitled Media"),
             "uploader": str(info.get("uploader") or info.get("channel") or "Unknown source")[:80],
             "durationSec": int(info.get("duration") or 0),
-            "thumbnailUrl": str(info.get("thumbnail") or (gallery_items[0]["url"] if gallery_items else "")),
+            "thumbnailUrl": best_thumb or (gallery_items[0]["url"] if gallery_items else ""),
             "sourceName": str(info.get("extractor_key") or urlparse(safe_url).netloc or "Web"),
             "engineVersion": get_engine_version(),
             "mediaKind": "mixed" if gallery_items else "video",
-            "formats": formats_out[:12],
+            "formats": formats_out[:14],
             "galleryItems": gallery_items,
         })
     except Exception as exc:
@@ -476,6 +529,24 @@ def extract_gallery(url: str, cookie_file: Optional[str] = None) -> str:
     )
 
 
+def download_image_fallback(
+    url: str,
+    out_path: str,
+    referer: str = "",
+    cookie_file: Optional[str] = None,
+) -> str:
+    """Binary fallback downloader for CDN image URLs that returned HTTP 400/403 in OkHttp."""
+    import media_images  # type: ignore
+
+    return media_images.download_binary_url(
+        url=url,
+        out_path=out_path,
+        referer=referer or None,
+        cookie_file=cookie_file or None,
+        url_validator=validate_public_url,
+    )
+
+
 def download_media(
     url: str,
     out_dir: str,
@@ -506,6 +577,8 @@ def download_media(
 
     os.makedirs(out_dir, exist_ok=True)
     last_emit = 0.0
+    last_downloaded = 0
+    last_total = 0
     downloaded_parts: List[str] = []
 
     def _emit(payload: Dict[str, Any], force: bool = False) -> None:
@@ -525,6 +598,7 @@ def download_media(
                 pass
 
     def _progress_hook(d: Dict[str, Any]) -> None:
+        nonlocal last_downloaded, last_total
         if cancel_flag_path and os.path.exists(cancel_flag_path):
             raise RuntimeError("CANCELLED_BY_USER")
 
@@ -532,6 +606,8 @@ def download_media(
         if status == "downloading":
             downloaded = int(d.get("downloaded_bytes") or 0)
             total = int(d.get("total_bytes") or d.get("total_bytes_estimate") or 0)
+            last_downloaded = max(last_downloaded, downloaded)
+            last_total = max(last_total, total)
             speed = float(d.get("speed") or 0.0)
             eta = int(d.get("eta") or -1)
             progress = (downloaded / total) if total > 0 else 0.0
@@ -539,7 +615,7 @@ def download_media(
                 "state": "DOWNLOADING",
                 "downloadedBytes": downloaded,
                 "totalBytes": total,
-                "progress": max(0.0, min(1.0, progress)),
+                "progress": max(0.0, min(0.95, progress)),
                 "speedBytesPerSec": speed,
                 "etaSeconds": eta,
             })
@@ -547,11 +623,40 @@ def download_media(
             filename = str(d.get("filename") or "")
             if filename and os.path.isfile(filename):
                 downloaded_parts.append(filename)
+                fsize = os.path.getsize(filename)
+                last_downloaded = max(last_downloaded, fsize)
+                last_total = max(last_total, fsize)
             _emit({
                 "state": "MERGING" if requires_merge else "EXPORTING",
+                "downloadedBytes": last_downloaded,
+                "totalBytes": last_total,
                 "progress": 0.96 if requires_merge else 0.99,
                 "filename": os.path.basename(filename),
             }, force=True)
+
+    def _download_single(yt_dlp_mod, fmt_selector: str, base: Dict[str, Any]) -> Dict[str, Any]:
+        opts = dict(base)
+        opts.update({
+            "format": fmt_selector,
+            "outtmpl": os.path.join(out_dir, "%(title).100s_%(id)s.%(ext)s"),
+        })
+        if _has_ffmpeg(ffmpeg_location):
+            opts["merge_output_format"] = "mp4"
+        with yt_dlp_mod.YoutubeDL(opts) as ydl:
+            info_local = ydl.extract_info(safe_url, download=True)
+            path_local = ydl.prepare_filename(info_local)
+        if not os.path.isfile(path_local):
+            stem, _ = os.path.splitext(path_local)
+            for candidate_ext in (".mp4", ".m4a", ".webm", ".mkv"):
+                cand = f"{stem}{candidate_ext}"
+                if os.path.isfile(cand):
+                    path_local = cand
+                    break
+        if not os.path.isfile(path_local) and downloaded_parts:
+            existing = [p for p in downloaded_parts if os.path.isfile(p)]
+            if existing:
+                path_local = max(existing, key=lambda p: os.path.getsize(p))
+        return {"info": info_local, "path": path_local}
 
     try:
         yt_dlp = _import_ytdlp()
@@ -568,74 +673,93 @@ def download_media(
             "progress_hooks": [_progress_hook],
         })
 
-        # Without FFmpeg on Android, download separate video & audio streams cleanly so
-        # Kotlin's MediaMuxerProcessor merges them without yt-dlp throwing an FFmpeg error.
+        info = None
+        final_path = ""
+        video_part = ""
+        audio_part = ""
+        progressive_fallback = "best[ext=mp4][vcodec!=none][acodec!=none]/best[ext=mp4]/best"
+
+        # Without FFmpeg on Android, try dual-track download for H.264/HEVC+AAC streams;
+        # if either track is unavailable or uses VP9/AV1/Opus (which MediaMuxer rejects),
+        # automatically fall back to a ready-to-play progressive MP4 stream.
         if requires_merge and not ffmpeg_available and format_id and "+" not in format_id and "/" not in format_id:
-            video_opts = dict(base_opts)
-            video_opts.update({
-                "format": format_id,
-                "outtmpl": os.path.join(out_dir, "%(title).90s_%(id)s_v.%(ext)s"),
-            })
-            with yt_dlp.YoutubeDL(video_opts) as ydl:
-                info = ydl.extract_info(safe_url, download=True)
-                video_part = ydl.prepare_filename(info)
-
-            audio_opts = dict(base_opts)
-            audio_opts.update({
-                "format": "bestaudio[ext=m4a]/bestaudio",
-                "outtmpl": os.path.join(out_dir, "%(title).90s_%(id)s_a.%(ext)s"),
-            })
-            with yt_dlp.YoutubeDL(audio_opts) as ydl:
-                audio_info = ydl.extract_info(safe_url, download=True)
-                audio_part = ydl.prepare_filename(audio_info)
-
-            if os.path.isfile(video_part) and os.path.isfile(audio_part):
-                return json.dumps({
-                    "ok": True,
-                    "filePath": "",
-                    "videoPath": video_part,
-                    "audioPath": audio_part,
-                    "title": sanitize_filename((info or {}).get("title") or "FluxFetch Media"),
-                    "ext": "mp4",
-                    "bytesWritten": os.path.getsize(video_part) + os.path.getsize(audio_part),
-                    "sourceName": str((info or {}).get("extractor_key") or "Web"),
-                    "engineVersion": get_engine_version(),
+            try:
+                video_opts = dict(base_opts)
+                video_opts.update({
+                    "format": format_id,
+                    "outtmpl": os.path.join(out_dir, "%(title).90s_%(id)s_v.%(ext)s"),
                 })
-            final_path = video_part if os.path.isfile(video_part) else ""
+                with yt_dlp.YoutubeDL(video_opts) as ydl:
+                    v_info = ydl.extract_info(safe_url, download=True)
+                    v_candidate = ydl.prepare_filename(v_info)
+                info = v_info
+                v_codec = str((v_info or {}).get("vcodec") or "")
+                v_ext = os.path.splitext(v_candidate)[1].lstrip(".").lower()
+
+                if not _is_muxer_friendly_codec(v_codec, "none", v_ext):
+                    raise RuntimeError(f"INCOMPATIBLE_MUX_CODEC: {v_codec or v_ext}")
+
+                audio_opts = dict(base_opts)
+                audio_opts.update({
+                    "format": "bestaudio[ext=m4a][acodec^=mp4a]/bestaudio[ext=m4a]",
+                    "outtmpl": os.path.join(out_dir, "%(title).90s_%(id)s_a.%(ext)s"),
+                })
+                with yt_dlp.YoutubeDL(audio_opts) as ydl:
+                    a_info = ydl.extract_info(safe_url, download=True)
+                    a_candidate = ydl.prepare_filename(a_info)
+
+                if os.path.isfile(v_candidate) and os.path.isfile(a_candidate):
+                    return json.dumps({
+                        "ok": True,
+                        "filePath": "",
+                        "videoPath": v_candidate,
+                        "audioPath": a_candidate,
+                        "title": sanitize_filename((v_info or {}).get("title") or "FluxFetch Media"),
+                        "ext": "mp4",
+                        "bytesWritten": os.path.getsize(v_candidate) + os.path.getsize(a_candidate),
+                        "sourceName": str((v_info or {}).get("extractor_key") or "Web"),
+                        "engineVersion": get_engine_version(),
+                    })
+                raise RuntimeError("INCOMPATIBLE_MUX_CODEC: missing compatible audio track")
+            except Exception as mux_exc:
+                if "CANCELLED_BY_USER" in str(mux_exc):
+                    raise
+                # Remove incompatible temp track parts before falling back to ready MP4
+                for p in list(downloaded_parts):
+                    try:
+                        if os.path.isfile(p) and (p.endswith("_v.mp4") or p.endswith("_v.webm") or p.endswith("_a.m4a")):
+                            os.remove(p)
+                    except Exception:
+                        pass
+                downloaded_parts.clear()
+                res = _download_single(yt_dlp, progressive_fallback, base_opts)
+                info = res["info"]
+                final_path = res["path"]
         else:
             selected_format = resolve_format_selector(format_id, requires_merge=requires_merge and ffmpeg_available)
             if not ffmpeg_available and ("+" in selected_format):
-                selected_format = "best[ext=mp4]/best"
+                selected_format = progressive_fallback
+            try:
+                res = _download_single(yt_dlp, selected_format, base_opts)
+                info = res["info"]
+                final_path = res["path"]
+            except Exception as fmt_exc:
+                if "CANCELLED_BY_USER" in str(fmt_exc) or selected_format == progressive_fallback:
+                    raise
+                res = _download_single(yt_dlp, progressive_fallback, base_opts)
+                info = res["info"]
+                final_path = res["path"]
 
-            opts = dict(base_opts)
-            opts.update({
-                "format": selected_format,
-                "outtmpl": os.path.join(out_dir, "%(title).100s_%(id)s.%(ext)s"),
-            })
-            if ffmpeg_available:
-                opts["merge_output_format"] = "mp4"
-
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(safe_url, download=True)
-                final_path = ydl.prepare_filename(info)
-
-            if not os.path.isfile(final_path):
-                stem, _ = os.path.splitext(final_path)
-                candidate_mp4 = f"{stem}.mp4"
-                if os.path.isfile(candidate_mp4):
-                    final_path = candidate_mp4
-
-        video_part = None
-        audio_part = None
         if not os.path.isfile(final_path) and len(downloaded_parts) >= 2:
-            video_part = downloaded_parts[0]
-            audio_part = downloaded_parts[1]
+            existing = [p for p in downloaded_parts if os.path.isfile(p)]
+            if len(existing) >= 2:
+                video_part, audio_part = existing[0], existing[1]
 
         return json.dumps({
             "ok": True,
             "filePath": final_path if os.path.isfile(final_path) else "",
-            "videoPath": video_part or "",
-            "audioPath": audio_part or "",
+            "videoPath": video_part,
+            "audioPath": audio_part,
             "title": sanitize_filename((info or {}).get("title") or "FluxFetch Media"),
             "ext": os.path.splitext(final_path)[1].lstrip(".") or "mp4",
             "bytesWritten": os.path.getsize(final_path) if os.path.isfile(final_path) else 0,

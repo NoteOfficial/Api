@@ -19,13 +19,16 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.BatteryAlert
 import androidx.compose.material.icons.rounded.Cancel
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Queue
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Thermostat
+import androidx.compose.material.icons.rounded.VideoFile
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -43,13 +46,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import coil.compose.AsyncImage
 import com.example.data.db.DownloadTaskEntity
 import com.example.data.model.AppSettings
 import com.example.data.model.DeviceGuardStatus
 import com.example.data.model.DownloadStatus
+import com.example.data.model.MediaCategory
 import com.example.data.model.formatBytes
 import com.example.data.model.formatEta
 import com.example.data.model.formatSpeed
@@ -314,8 +320,9 @@ private fun QueueTaskCard(
 ) {
     val visualPrefs = LocalFluxVisualPrefs.current
     val status = task.statusEnum
+    val rawTarget = if (status == DownloadStatus.FAILED && task.downloadedBytes == 0L) 0f else task.progress.coerceIn(0f, 1f)
     val smoothedProgress by animateFloatAsState(
-        targetValue = task.progress.coerceIn(0f, 1f),
+        targetValue = rawTarget,
         label = "task_progress_${task.id}"
     )
 
@@ -355,20 +362,59 @@ private fun QueueTaskCard(
 
         Spacer(modifier = Modifier.height(8.dp))
 
-        Text(
-            text = task.title,
-            style = MaterialTheme.typography.titleMedium,
-            color = TextPrimary,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis
-        )
-        Text(
-            text = task.sourceName,
-            style = MaterialTheme.typography.labelSmall,
-            color = TextTertiary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(52.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(SlateElevated),
+                contentAlignment = Alignment.Center
+            ) {
+                val cat = task.categoryEnum
+                Icon(
+                    imageVector = when (cat) {
+                        MediaCategory.IMAGE -> Icons.Rounded.Image
+                        MediaCategory.VIDEO -> Icons.Rounded.VideoFile
+                        MediaCategory.AUDIO -> Icons.Rounded.AudioFile
+                    },
+                    contentDescription = null,
+                    tint = when (cat) {
+                        MediaCategory.IMAGE -> MintSignal
+                        MediaCategory.VIDEO -> ElectricCyan
+                        MediaCategory.AUDIO -> NeonIris
+                    },
+                    modifier = Modifier.size(22.dp)
+                )
+                if (task.thumbnailUrl.isNotBlank()) {
+                    AsyncImage(
+                        model = task.thumbnailUrl.replace("&amp;", "&"),
+                        contentDescription = task.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+            }
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = task.title,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = TextPrimary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = task.sourceName,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextTertiary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
 
         Spacer(modifier = Modifier.height(10.dp))
 

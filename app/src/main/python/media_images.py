@@ -120,9 +120,28 @@ def _load_cookies(cookie_file: Optional[str]) -> Optional[http.cookiejar.Mozilla
 def _decode_json_url(raw: str) -> str:
     if not raw:
         return ""
-    s = html_lib.unescape(raw)
-    s = s.replace(r"\/", "/").replace(r"\u0026", "&").replace(r"\u002F", "/").replace(r"\u003d", "=")
-    s = s.replace(r"\u0025", "%").replace("&amp;", "&").strip()
+    s = raw
+    for _ in range(2):
+        s = html_lib.unescape(s)
+        s = (
+            s.replace(r"\\/", "/")
+            .replace(r"\/", "/")
+            .replace(r"\\u0026", "&")
+            .replace(r"\u0026", "&")
+            .replace(r"\\u002F", "/")
+            .replace(r"\u002F", "/")
+            .replace(r"\\u002f", "/")
+            .replace(r"\u002f", "/")
+            .replace(r"\\u003d", "=")
+            .replace(r"\u003d", "=")
+            .replace(r"\\u0025", "%")
+            .replace(r"\u0025", "%")
+            .replace(r"\x26", "&")
+            .replace(r"\x3d", "=")
+            .replace(r"\x2f", "/")
+            .replace("&amp;", "&")
+            .strip()
+        )
     return s
 
 
@@ -461,27 +480,33 @@ def parse_facebook_html(page_html: str, source_url: str) -> Tuple[str, List[Dict
     title = _extract_title(page_html, metas, "Facebook Post")
     referer = "https://www.facebook.com/"
 
-    # 1. OpenGraph & Twitter cards (most reliable for public /share/p/ & photo links)
-    for k, v in metas:
-        if k in ("og:image", "og:image:secure_url", "twitter:image") and _is_usable_image_url(v):
-            items.append(_make_item(v, len(items) + 1, label=f"Photo {len(items) + 1}", referer=referer))
-        elif k in ("og:video", "og:video:secure_url") and v.startswith(("http://", "https://")):
-            items.append(_make_item(v, len(items) + 1, label="Facebook Video MP4", is_video=True, referer=referer, ext="mp4"))
-
-    # 2. High-res embedded JSON photo URIs (scontent*.fbcdn.net)
+    # 1. High-res embedded JSON photo & video URIs first (higher resolution than og:image thumbnails)
     json_patterns = [
         r'"photo_image"\s*:\s*\{[^}]*?"uri"\s*:\s*"(https?:\\?/\\?/[^"]*fbcdn[^"]+)"',
         r'"image"\s*:\s*\{[^}]*?"uri"\s*:\s*"(https?:\\?/\\?/[^"]*fbcdn[^"]+)"',
+        r'"uri"\s*:\s*"(https?:\\?/\\?/scontent[^"]*fbcdn\.net[^"]+)"',
+        r'"browser_native_hd_url"\s*:\s*"(https?:\\?/\\?/[^"]+)"',
         r'"playable_url_quality_hd"\s*:\s*"(https?:\\?/\\?/[^"]+)"',
+        r'"browser_native_sd_url"\s*:\s*"(https?:\\?/\\?/[^"]+)"',
+        r'"playable_url"\s*:\s*"(https?:\\?/\\?/[^"]+)"',
     ]
     for pat in json_patterns:
-        is_vid = "playable_url" in pat
+        is_vid = ("playable_url" in pat) or ("browser_native_" in pat)
         for m in re.finditer(pat, page_html):
             u = _decode_json_url(m.group(1))
             if is_vid and u.startswith("http"):
-                items.append(_make_item(u, len(items) + 1, label="Facebook HD Video", is_video=True, referer=referer, ext="mp4"))
-            elif _is_usable_image_url(u):
+                label = "Facebook HD Video" if "hd" in pat else "Facebook SD Video"
+                items.append(_make_item(u, len(items) + 1, label=label, is_video=True, referer=referer, ext="mp4"))
+            elif _is_usable_image_url(u) and "emoji" not in u.lower() and "/rsrc.php/" not in u.lower():
                 items.append(_make_item(u, len(items) + 1, label=f"Photo {len(items) + 1}", referer=referer))
+
+    # 2. OpenGraph & Twitter cards (most reliable fallback for /share/p/ & photo links)
+    for k, v in metas:
+        decoded = _decode_json_url(v)
+        if k in ("og:image", "og:image:secure_url", "twitter:image") and _is_usable_image_url(decoded):
+            items.append(_make_item(decoded, len(items) + 1, label=f"Photo {len(items) + 1}", referer=referer))
+        elif k in ("og:video", "og:video:secure_url") and decoded.startswith(("http://", "https://")):
+            items.append(_make_item(decoded, len(items) + 1, label="Facebook Video MP4", is_video=True, referer=referer, ext="mp4"))
 
     deduped = _dedupe_items(items)
     low_html = page_html.lower()
@@ -751,3 +776,117 @@ def extract_media_items(
             "sanitizedDetail": str(exc)[:240],
             "retryable": True,
         })
+
+
+def download_binary_url(
+    url: str,
+    out_path: str,
+    referer: Optional[str] = None,
+    cookie_file: Optional[str] = None,
+    max_bytes: int = 80 * 1024 * 1024,
+    url_validator=None,
+) -> str:
+    """
+    Multi-profile fallback downloader for social CDN images (Facebook fbcdn/fbsbx, Instagram,
+    TikTok, YouTube) when a direct OkHttp request gets HTTP 400/403 due to Referer or User-Agent.
+    """
+    try:
+        clean_url = _decode_json_url(url)
+        if url_validator:
+            url_validator(clean_url)
+        os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+        host = urllib.parse.urlparse(clean_url).netloc.lower()
+
+        profiles = [
+            {
+                "User-Agent": DESKTOP_UA,
+                "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+                "Accept-Language": "en-US,en;q=0.9",
+                "Referer": referer or "",
+            },
+            {
+                "User-Agent": DESKTOP_UA,
+                "Accept": "*/*",
+                "Accept-Language": "en-US,en;q=0.9",
+                "Referer": "",
+            },
+        ]
+        if any(k in host for k in ("fbcdn", "fbsbx", "facebook", "instagram", "cdninstagram")):
+            profiles.append({
+                "User-Agent": CRAWLER_UA,
+                "Accept": "image/*,*/*;q=0.8",
+                "Accept-Language": "en-US,en;q=0.9",
+                "Referer": "",
+            })
+
+        last_status = 0
+        last_err = ""
+        for prof in profiles:
+            try:
+                handlers: List[Any] = [
+                    urllib.request.HTTPSHandler(context=_make_ssl_context()),
+                    _SafeRedirectHandler(url_validator),
+                ]
+                if not any(k in host for k in ("fbcdn", "cdninstagram", "tiktokcdn", "ytimg")):
+                    jar = _load_cookies(cookie_file)
+                    if jar is not None:
+                        handlers.append(urllib.request.HTTPCookieProcessor(jar))
+                opener = urllib.request.build_opener(*handlers)
+                headers = {k: v for k, v in prof.items() if v}
+                req = urllib.request.Request(clean_url, headers=headers)
+                with opener.open(req, timeout=DEFAULT_TIMEOUT_SEC) as resp:
+                    last_status = resp.getcode()
+                    ctype = (resp.headers.get("Content-Type") or "image/jpeg").split(";")[0].strip().lower()
+                    if "text/html" in ctype:
+                        last_err = "CDN returned HTML instead of image bytes."
+                        continue
+                    written = 0
+                    with open(out_path, "wb") as out_fh:
+                        while True:
+                            chunk = resp.read(64 * 1024)
+                            if not chunk:
+                                break
+                            written += len(chunk)
+                            if written > max_bytes:
+                                raise RuntimeError("Image exceeded maximum safe download size.")
+                            out_fh.write(chunk)
+                    if written > 0:
+                        ext = "jpg"
+                        if "png" in ctype:
+                            ext = "png"
+                        elif "webp" in ctype:
+                            ext = "webp"
+                        elif "gif" in ctype:
+                            ext = "gif"
+                        elif "avif" in ctype:
+                            ext = "avif"
+                        elif "mp4" in ctype:
+                            ext = "mp4"
+                        return json.dumps({
+                            "ok": True,
+                            "filePath": out_path,
+                            "bytesWritten": written,
+                            "contentType": ctype,
+                            "ext": ext,
+                        })
+            except urllib.error.HTTPError as he:
+                last_status = he.code
+                last_err = f"HTTP {he.code}"
+            except Exception as ex:
+                last_err = str(ex)[:180]
+
+        code = "AUTH_REQUIRED" if last_status in (401, 403) else "FORMAT_UNAVAILABLE" if last_status in (400, 404, 410) else "NETWORK_DROP"
+        return json.dumps({
+            "ok": False,
+            "errorCode": code,
+            "message": f"Photo CDN rejected the download ({last_err or 'failed'}). Re-inspect the post to refresh expired links.",
+            "sanitizedDetail": last_err,
+        })
+    except Exception as exc:
+        return json.dumps({
+            "ok": False,
+            "errorCode": "NETWORK_DROP",
+            "message": "Photo download fallback failed.",
+            "sanitizedDetail": str(exc)[:200],
+        })
+

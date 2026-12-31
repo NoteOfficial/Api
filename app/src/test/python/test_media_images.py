@@ -114,6 +114,33 @@ class MediaImagesExtractorTests(unittest.TestCase):
         finally:
             os.unlink(path)
 
+    def test_muxer_friendly_codec_and_http_400_mapping(self):
+        self.assertTrue(downloader._is_muxer_friendly_codec("avc1.640028", "none", "mp4"))
+        self.assertTrue(downloader._is_muxer_friendly_codec("hev1.1.6.L150", "mp4a.40.2", "mp4"))
+        self.assertFalse(downloader._is_muxer_friendly_codec("vp09.00.41.08", "none", "webm"))
+        self.assertFalse(downloader._is_muxer_friendly_codec("av01.0.08M.08", "none", "mp4"))
+        self.assertFalse(downloader._is_muxer_friendly_codec("avc1", "opus", "mp4"))
+
+        mapped_400 = downloader.map_error_code("ERROR: unable to download video data: HTTP Error 400: Bad Request")
+        self.assertEqual(mapped_400["errorCode"], downloader.ERROR_FORMAT_UNAVAILABLE)
+
+        thumb = downloader._pick_best_thumbnail({
+            "thumbnail": "",
+            "thumbnails": [
+                {"url": "https://cdn.example.com/sm.jpg", "width": 320, "height": 180},
+                {"url": "https://cdn.example.com/hd.jpg", "width": 1280, "height": 720},
+            ],
+        })
+        self.assertEqual(thumb, "https://cdn.example.com/hd.jpg")
+
+    def test_decode_double_escaped_facebook_cdn_url(self):
+        raw = r"https:\/\/scontent.fdac14-1.fna.fbcdn.net\/v\/t39.30808-6\/photo.jpg?stp=dst-jpg\u0026amp;oh=abc\u003d123"
+        decoded = media_images._decode_json_url(raw)
+        self.assertEqual(
+            decoded,
+            "https://scontent.fdac14-1.fna.fbcdn.net/v/t39.30808-6/photo.jpg?stp=dst-jpg&oh=abc=123",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

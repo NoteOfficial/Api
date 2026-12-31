@@ -252,27 +252,31 @@ private fun LibraryItemCard(
                     ),
                 contentAlignment = Alignment.Center
             ) {
-                if (isImage && !item.exportedUri.isNullOrBlank()) {
+                Icon(
+                    imageVector = when {
+                        isImage -> Icons.Rounded.Image
+                        isVideo -> Icons.Rounded.VideoFile
+                        else -> Icons.Rounded.AudioFile
+                    },
+                    contentDescription = null,
+                    tint = when {
+                        isImage -> MintSignal
+                        isVideo -> ElectricCyan
+                        else -> NeonIris
+                    },
+                    modifier = Modifier.size(26.dp)
+                )
+                val previewModel: Any? = when {
+                    isImage && !item.exportedUri.isNullOrBlank() -> Uri.parse(item.exportedUri)
+                    item.thumbnailUrl.isNotBlank() -> item.thumbnailUrl.replace("&amp;", "&")
+                    else -> null
+                }
+                if (previewModel != null) {
                     AsyncImage(
-                        model = Uri.parse(item.exportedUri),
+                        model = previewModel,
                         contentDescription = item.title,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
-                    )
-                } else {
-                    Icon(
-                        imageVector = when {
-                            isImage -> Icons.Rounded.Image
-                            isVideo -> Icons.Rounded.VideoFile
-                            else -> Icons.Rounded.AudioFile
-                        },
-                        contentDescription = null,
-                        tint = when {
-                            isImage -> MintSignal
-                            isVideo -> ElectricCyan
-                            else -> NeonIris
-                        },
-                        modifier = Modifier.size(26.dp)
                     )
                 }
             }
