@@ -10,10 +10,25 @@
 /.idea/assetWizardSettings.xml
 .DS_Store
 /build
+/build-outputs
+app/build
 /captures
 .externalNativeBuild
 .cxx
 local.properties
 .env
-debug.keystore
 .android-preview/
+
+# Never commit keystores, private keys, or signing secrets
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pem
+*.key
+debug.keystore
+debug.keystore.base64
+my-upload-key.jks
+mr-tk-auto-build.jks
+keystore.properties
+signing.properties
