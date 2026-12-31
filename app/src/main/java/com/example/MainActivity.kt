@@ -215,6 +215,13 @@ private fun FluxFetchRoot(viewModel: FluxFetchViewModel) {
                                 onUrlChanged = viewModel::updateUrlInput,
                                 onInspect = viewModel::inspectCurrentUrl,
                                 onSelectFormat = viewModel::selectFormat,
+                                onToggleGalleryItem = viewModel::toggleGalleryItem,
+                                onSelectAllGallery = viewModel::selectAllGallery,
+                                onClearGallerySelection = viewModel::clearGallerySelection,
+                                onDownloadSelectedGallery = viewModel::downloadSelectedGallery,
+                                onDownloadAllGallery = viewModel::downloadAllGallery,
+                                onDownloadSingleGalleryItem = viewModel::downloadSingleGalleryItem,
+                                onBatchInspectLinks = viewModel::batchInspectAndQueue,
                                 onDownloadClick = requestDownloadWithNotificationCheck,
                                 onNotify = viewModel::postMessage,
                                 modifier = contentModifier
@@ -229,6 +236,7 @@ private fun FluxFetchRoot(viewModel: FluxFetchViewModel) {
                                 onCancel = viewModel::cancelTask,
                                 onPauseAll = viewModel::pauseAll,
                                 onResumeAll = viewModel::resumeAll,
+                                onRetryFailed = viewModel::retryAllFailed,
                                 modifier = contentModifier
                             )
                             FluxTab.LIBRARY -> LibraryScreen(
@@ -254,6 +262,7 @@ private fun FluxFetchRoot(viewModel: FluxFetchViewModel) {
                                 onSignatureRgbChange = viewModel::setSignatureRgbGlass,
                                 onAutoClipboardChange = viewModel::setAutoClipboardCheck,
                                 onWifiOnlyChange = viewModel::setWifiOnly,
+                                onDefaultQualityChange = viewModel::setDefaultQuality,
                                 onManifestUrlChange = viewModel::setManifestUrl,
                                 onCheckManifest = viewModel::checkCompatibilityManifest,
                                 onCleanTemp = viewModel::cleanTempFiles,

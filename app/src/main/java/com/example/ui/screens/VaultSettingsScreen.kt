@@ -3,6 +3,7 @@ package com.example.ui.screens
 import android.content.Intent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -97,6 +98,7 @@ fun VaultSettingsScreen(
     onSignatureRgbChange: (Boolean) -> Unit,
     onAutoClipboardChange: (Boolean) -> Unit,
     onWifiOnlyChange: (Boolean) -> Unit,
+    onDefaultQualityChange: (com.example.data.model.DefaultQualityPreference) -> Unit,
     onManifestUrlChange: (String) -> Unit,
     onCheckManifest: () -> Unit,
     onCleanTemp: () -> Unit,
@@ -260,6 +262,46 @@ fun VaultSettingsScreen(
             }
 
             Spacer(modifier = Modifier.height(12.dp))
+            Text("Default Quality", style = MaterialTheme.typography.labelLarge, color = TextSecondary)
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                com.example.data.model.DefaultQualityPreference.entries.forEach { pref ->
+                    val selected = settings.defaultQuality == pref.name
+                    FilterChip(
+                        selected = selected,
+                        onClick = { onDefaultQualityChange(pref) },
+                        label = {
+                            Text(
+                                text = pref.label,
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1
+                            )
+                        },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = ElectricCyanDim,
+                            selectedLabelColor = ElectricCyan,
+                            containerColor = SlateElevated,
+                            labelColor = TextSecondary
+                        ),
+                        border = FilterChipDefaults.filterChipBorder(
+                            enabled = true,
+                            selected = selected,
+                            borderColor = FrostHairline,
+                            selectedBorderColor = ElectricCyan.copy(alpha = 0.55f)
+                        ),
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("default_quality_${pref.name.lowercase()}")
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
             HorizontalDivider(color = FrostHairline)
             Spacer(modifier = Modifier.height(10.dp))
 
@@ -306,6 +348,11 @@ fun VaultSettingsScreen(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 StatusPill(text = compatibilityStatus.bundledEngine, tone = PillTone.CYAN)
                 StatusPill(text = "yt-dlp: ${compatibilityStatus.ytDlpVersion}", tone = PillTone.IRIS)
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                StatusPill(text = "Photos & Carousels", tone = PillTone.MINT)
+                StatusPill(text = "Multi-Select Batch", tone = PillTone.CYAN)
             }
             Spacer(modifier = Modifier.height(8.dp))
             Text(

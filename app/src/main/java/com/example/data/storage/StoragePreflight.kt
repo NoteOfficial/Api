@@ -139,7 +139,11 @@ class StoragePreflight(private val context: Context) {
             require(sourceFile.exists() && sourceFile.isFile) { "Staging file not found." }
             val safeName = sanitizeFileName(displayName, ext)
             val resolvedMime = mimeType.ifBlank {
-                if (category == MediaCategory.AUDIO) "audio/mp4" else "video/mp4"
+                when (category) {
+                    MediaCategory.AUDIO -> "audio/mp4"
+                    MediaCategory.IMAGE -> "image/jpeg"
+                    MediaCategory.VIDEO -> "video/mp4"
+                }
             }
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -151,6 +155,9 @@ class StoragePreflight(private val context: Context) {
                     MediaCategory.AUDIO ->
                         MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY) to
                             "${Environment.DIRECTORY_MUSIC}/FluxFetch"
+                    MediaCategory.IMAGE ->
+                        MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY) to
+                            "${Environment.DIRECTORY_PICTURES}/FluxFetch"
                 }
                 val fallbackTarget =
                     MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY) to

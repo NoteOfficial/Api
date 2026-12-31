@@ -25,6 +25,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.VideoFile
@@ -90,6 +91,7 @@ fun LibraryScreen(
             LibraryFilter.ALL -> items
             LibraryFilter.VIDEOS -> items.filter { it.categoryEnum == MediaCategory.VIDEO }
             LibraryFilter.AUDIO -> items.filter { it.categoryEnum == MediaCategory.AUDIO }
+            LibraryFilter.PHOTOS -> items.filter { it.categoryEnum == MediaCategory.IMAGE }
             LibraryFilter.SOURCE -> items.sortedBy { it.sourceName.lowercase() }
         }
     }
@@ -170,7 +172,7 @@ fun LibraryScreen(
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "Completed downloads are moved out of private cache into Movies/FluxFetch or Music/FluxFetch.",
+                        text = "Completed downloads are saved via MediaStore to Movies/FluxFetch, Music/FluxFetch, or Pictures/FluxFetch.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = TextSecondary
                     )
@@ -230,6 +232,7 @@ private fun LibraryItemCard(
     onDelete: () -> Unit
 ) {
     val isVideo = item.categoryEnum == MediaCategory.VIDEO
+    val isImage = item.categoryEnum == MediaCategory.IMAGE
     GlassCard {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -238,17 +241,40 @@ private fun LibraryItemCard(
         ) {
             Box(
                 modifier = Modifier
-                    .size(48.dp)
+                    .size(56.dp)
                     .clip(RoundedCornerShape(14.dp))
-                    .background(if (isVideo) ElectricCyanDim else NeonIrisDim),
+                    .background(
+                        when {
+                            isImage -> MintSignal.copy(alpha = 0.16f)
+                            isVideo -> ElectricCyanDim
+                            else -> NeonIrisDim
+                        }
+                    ),
                 contentAlignment = Alignment.Center
             ) {
-                Icon(
-                    imageVector = if (isVideo) Icons.Rounded.VideoFile else Icons.Rounded.AudioFile,
-                    contentDescription = null,
-                    tint = if (isVideo) ElectricCyan else NeonIris,
-                    modifier = Modifier.size(24.dp)
-                )
+                if (isImage && !item.exportedUri.isNullOrBlank()) {
+                    AsyncImage(
+                        model = Uri.parse(item.exportedUri),
+                        contentDescription = item.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    Icon(
+                        imageVector = when {
+                            isImage -> Icons.Rounded.Image
+                            isVideo -> Icons.Rounded.VideoFile
+                            else -> Icons.Rounded.AudioFile
+                        },
+                        contentDescription = null,
+                        tint = when {
+                            isImage -> MintSignal
+                            isVideo -> ElectricCyan
+                            else -> NeonIris
+                        },
+                        modifier = Modifier.size(26.dp)
+                    )
+                }
             }
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
@@ -262,7 +288,14 @@ private fun LibraryItemCard(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    StatusPill(text = item.ext.uppercase(), tone = if (isVideo) PillTone.CYAN else PillTone.IRIS)
+                    StatusPill(
+                        text = item.ext.uppercase(),
+                        tone = when {
+                            isImage -> PillTone.MINT
+                            isVideo -> PillTone.CYAN
+                            else -> PillTone.IRIS
+                        }
+                    )
                     StatusPill(text = formatBytes(item.downloadedBytes), tone = PillTone.MINT)
                 }
             }

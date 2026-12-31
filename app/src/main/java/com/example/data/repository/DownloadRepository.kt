@@ -10,11 +10,13 @@ import com.example.data.engine.ExtractionEngine
 import com.example.data.engine.FluxEngineException
 import com.example.data.engine.HybridExtractionEngine
 import com.example.data.model.AppSettings
+import com.example.data.model.BatchEnqueueResult
 import com.example.data.model.CompatibilityStatus
 import com.example.data.model.DeviceGuardStatus
 import com.example.data.model.DownloadStatus
 import com.example.data.model.FluxErrorCode
 import com.example.data.model.MediaFormatOption
+import com.example.data.model.MediaGalleryItem
 import com.example.data.model.MediaInspectionResult
 import com.example.data.model.StoragePreflightResult
 import com.example.data.preferences.SettingsRepository
@@ -174,6 +176,79 @@ class DownloadRepository(
         return EnqueueOutcome.Enqueued(taskId)
     }
 
+    suspend fun enqueueGalleryBatch(
+        inspection: MediaInspectionResult,
+        selectedItems: List<MediaGalleryItem>
+    ): BatchEnqueueResult {
+        var enqueued = 0
+        var duplicates = 0
+        var storageBlocked = 0
+
+        selectedItems.forEachIndexed { idx, item ->
+            val canonicalUrl = HybridExtractionEngine.normalizeUrlForDedupe(item.url)
+            val formatKey = if (item.isVideo) "direct_url::${item.url}" else "img_${item.id}"
+            val existing = dao.findActiveDuplicate(canonicalUrl, formatKey)
+            if (existing != null) {
+                duplicates++
+                return@forEachIndexed
+            }
+
+            val preflight = storagePreflight.checkPreflight(item.estimatedBytes)
+            if (!preflight.hasEnoughSpace) {
+                storageBlocked++
+                return@forEachIndexed
+            }
+
+            val safeExt = item.ext.lowercase().ifBlank { if (item.isVideo) "mp4" else "jpg" }
+            val mime = when {
+                item.isVideo -> "video/mp4"
+                safeExt == "png" -> "image/png"
+                safeExt == "webp" -> "image/webp"
+                safeExt == "gif" -> "image/gif"
+                safeExt == "avif" -> "image/avif"
+                else -> "image/jpeg"
+            }
+            val displayTitle = if (selectedItems.size == 1 && !item.isThumbnail) {
+                inspection.title
+            } else {
+                "${inspection.title}_${item.label.replace(Regex("[^a-zA-Z0-9]+"), "_").trim('_').ifBlank { (idx + 1).toString() }}"
+            }
+
+            val partFile = File(
+                storagePreflight.stagingDir,
+                "flux_img_${System.currentTimeMillis()}_${idx}_${item.id.replace(Regex("[^a-zA-Z0-9_]"), "_")}.part"
+            )
+            val now = System.currentTimeMillis()
+            dao.insert(
+                DownloadTaskEntity(
+                    normalizedUrl = canonicalUrl,
+                    formatId = formatKey,
+                    formatLabel = "${item.label} • ${item.resolutionLabel}",
+                    ext = safeExt,
+                    mimeType = mime,
+                    category = item.category.name,
+                    title = displayTitle,
+                    sourceName = inspection.sourceName,
+                    uploader = inspection.uploader,
+                    thumbnailUrl = item.previewUrl,
+                    requiresMerge = false,
+                    status = DownloadStatus.QUEUED.name,
+                    totalBytes = item.estimatedBytes,
+                    tempFilePath = partFile.absolutePath,
+                    createdAtMs = now,
+                    updatedAtMs = now
+                )
+            )
+            enqueued++
+        }
+
+        if (enqueued > 0) {
+            LogSanitizer.record("I", "Batch", "Queued $enqueued photo/media item(s) from ${inspection.sourceName}.")
+            scheduleNext()
+        }
+        return BatchEnqueueResult(enqueued, duplicates, storageBlocked)
+    }
+
     suspend fun pauseTask(id: Long) {
         signalCancelFlag(id)
         activeJobs.remove(id)?.cancel()
@@ -242,6 +317,12 @@ class DownloadRepository(
     suspend fun resumeAllPaused() {
         val queue = dao.observeQueue().first()
         queue.filter { it.statusEnum == DownloadStatus.PAUSED || it.statusEnum == DownloadStatus.FAILED }
+            .forEach { resumeTask(it.id) }
+    }
+
+    suspend fun retryAllFailed() {
+        val queue = dao.observeQueue().first()
+        queue.filter { it.statusEnum == DownloadStatus.FAILED }
             .forEach { resumeTask(it.id) }
     }
 

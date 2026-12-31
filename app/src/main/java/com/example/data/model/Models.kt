@@ -67,14 +67,23 @@ enum class FluxErrorCode(val title: String, val retryable: Boolean, val guidance
 
 enum class MediaCategory {
     VIDEO,
-    AUDIO
+    AUDIO,
+    IMAGE
 }
 
 enum class LibraryFilter(val label: String) {
     ALL("All"),
     VIDEOS("Videos"),
     AUDIO("Audio"),
+    PHOTOS("Photos"),
     SOURCE("Source")
+}
+
+enum class DefaultQualityPreference(val label: String) {
+    BEST_READY("Best Ready"),
+    HD_1080("1080p HD"),
+    SD_720("720p"),
+    AUDIO_ONLY("Audio Only")
 }
 
 data class MediaFormatOption(
@@ -92,6 +101,26 @@ data class MediaFormatOption(
         get() = if (hasVideo) MediaCategory.VIDEO else MediaCategory.AUDIO
 }
 
+data class MediaGalleryItem(
+    val id: String,
+    val url: String,
+    val previewUrl: String = url,
+    val label: String,
+    val ext: String = "jpg",
+    val width: Int = 0,
+    val height: Int = 0,
+    val estimatedBytes: Long = 0L,
+    val isVideo: Boolean = false,
+    val isThumbnail: Boolean = false,
+    val referer: String = ""
+) {
+    val category: MediaCategory
+        get() = if (isVideo) MediaCategory.VIDEO else MediaCategory.IMAGE
+
+    val resolutionLabel: String
+        get() = if (width > 0 && height > 0) "${width}×${height}" else ext.uppercase(java.util.Locale.US)
+}
+
 data class MediaInspectionResult(
     val normalizedUrl: String,
     val title: String,
@@ -102,7 +131,15 @@ data class MediaInspectionResult(
     val mimeType: String,
     val engineLabel: String,
     val formats: List<MediaFormatOption>,
-    val isDirectStream: Boolean
+    val isDirectStream: Boolean,
+    val mediaKind: String = "video",
+    val galleryItems: List<MediaGalleryItem> = emptyList()
+)
+
+data class BatchEnqueueResult(
+    val enqueuedCount: Int,
+    val duplicateCount: Int,
+    val storageBlockedCount: Int
 )
 
 data class AppSettings(
@@ -112,7 +149,8 @@ data class AppSettings(
     val maxConcurrency: Int = 2,
     val speedCapKbps: Int = 0,
     val cookieVaultEnabled: Boolean = false,
-    val manifestUrl: String = ""
+    val manifestUrl: String = "",
+    val defaultQuality: String = DefaultQualityPreference.BEST_READY.name
 )
 
 data class StoragePreflightResult(

@@ -35,13 +35,17 @@ import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Collections
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.DynamicFeed
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Merge
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.VideoFile
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -51,10 +55,12 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -85,15 +91,18 @@ import coil.compose.AsyncImage
 import com.example.R
 import com.example.data.model.AppSettings
 import com.example.data.model.MediaFormatOption
+import com.example.data.model.MediaGalleryItem
 import com.example.data.model.StoragePreflightResult
 import com.example.data.model.formatBytes
 import com.example.data.model.formatDuration
 import com.example.ui.FluxFetchViewModel
 import com.example.ui.InspectionUiState
 import com.example.ui.components.FluxErrorCard
+import com.example.ui.components.GalleryMultiSelectCard
 import com.example.ui.components.GlassCard
 import com.example.ui.components.PillTone
 import com.example.ui.components.StatusPill
+import com.example.ui.theme.SlateGlass
 import com.example.ui.theme.AmberHold
 import com.example.ui.theme.CrimsonAlert
 import com.example.ui.theme.ElectricCyan
@@ -119,6 +128,13 @@ fun HomeScreen(
     onUrlChanged: (String) -> Unit,
     onInspect: () -> Unit,
     onSelectFormat: (MediaFormatOption) -> Unit,
+    onToggleGalleryItem: (String) -> Unit,
+    onSelectAllGallery: () -> Unit,
+    onClearGallerySelection: () -> Unit,
+    onDownloadSelectedGallery: () -> Unit,
+    onDownloadAllGallery: () -> Unit,
+    onDownloadSingleGalleryItem: (MediaGalleryItem) -> Unit,
+    onBatchInspectLinks: (String) -> Unit,
     onDownloadClick: () -> Unit,
     onNotify: (String) -> Unit,
     modifier: Modifier = Modifier
@@ -128,6 +144,8 @@ fun HomeScreen(
     val visualPrefs = LocalFluxVisualPrefs.current
     val scrollState = rememberScrollState()
     var clipboardHintUrl by remember { mutableStateOf<String?>(null) }
+    var showBatchDialog by remember { mutableStateOf(false) }
+    var batchText by remember { mutableStateOf("") }
 
     DisposableEffect(lifecycleOwner, settings.autoClipboardCheck, urlInput) {
         if (!settings.autoClipboardCheck) {
@@ -193,7 +211,7 @@ fun HomeScreen(
                     .testTag("url_input_field"),
                 placeholder = {
                     Text(
-                        text = "Paste a direct .mp4/.m4a/.mp3 or shared link…",
+                        text = "YouTube, TikTok, IG, FB photo/video or direct link…",
                         color = TextTertiary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -310,6 +328,35 @@ fun HomeScreen(
                 }
             }
 
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // Supported platforms + Batch Links button
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedButton(
+                    onClick = { showBatchDialog = true },
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("open_batch_links_button"),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, NeonIris.copy(alpha = 0.55f)),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = NeonIris)
+                ) {
+                    Icon(Icons.Rounded.DynamicFeed, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Batch Links", style = MaterialTheme.typography.labelLarge)
+                }
+                StatusPill(text = "YouTube", tone = PillTone.CYAN)
+                StatusPill(text = "TikTok + Slides", tone = PillTone.MINT)
+                StatusPill(text = "IG Photos", tone = PillTone.IRIS)
+                StatusPill(text = "FB Public", tone = PillTone.CYAN)
+            }
+
             if (settings.autoClipboardCheck && clipboardHintUrl != null) {
                 val hintUrl = clipboardHintUrl!!
                 Spacer(modifier = Modifier.height(10.dp))
@@ -380,6 +427,12 @@ fun HomeScreen(
                 PreviewAndFormatCard(
                     state = success,
                     onSelectFormat = onSelectFormat,
+                    onToggleGalleryItem = onToggleGalleryItem,
+                    onSelectAllGallery = onSelectAllGallery,
+                    onClearGallerySelection = onClearGallerySelection,
+                    onDownloadSelectedGallery = onDownloadSelectedGallery,
+                    onDownloadAllGallery = onDownloadAllGallery,
+                    onDownloadSingleGalleryItem = onDownloadSingleGalleryItem,
                     onDownloadClick = onDownloadClick
                 )
             }
@@ -404,7 +457,7 @@ fun HomeScreen(
                         color = TextPrimary
                     )
                     Text(
-                        text = "DRM/paid streaming is unsupported. Downloads stay inside app-private storage during transfer, then export cleanly to MediaStore (Movies/Music).",
+                        text = "DRM/paid/private streams are unsupported without permission. Media exports cleanly via MediaStore (Movies, Music, Pictures).",
                         style = MaterialTheme.typography.bodyMedium,
                         color = TextSecondary
                     )
@@ -452,6 +505,60 @@ fun HomeScreen(
         }
 
         Spacer(modifier = Modifier.height(12.dp))
+    }
+
+    if (showBatchDialog) {
+        AlertDialog(
+            onDismissRequest = { showBatchDialog = false },
+            containerColor = SlateGlass,
+            title = { Text("Batch Links Queue", color = TextPrimary) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Paste up to 15 public video or photo links (one per line). FluxFetch will inspect each link and queue your default quality or all carousel photos.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextSecondary
+                    )
+                    OutlinedTextField(
+                        value = batchText,
+                        onValueChange = { batchText = it },
+                        placeholder = { Text("https://...\nhttps://...", color = TextTertiary) },
+                        minLines = 4,
+                        maxLines = 8,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("batch_links_input"),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = ElectricCyan,
+                            unfocusedBorderColor = FrostHairline,
+                            focusedContainerColor = ObsidianDeep,
+                            unfocusedContainerColor = ObsidianDeep,
+                            focusedTextColor = TextPrimary,
+                            unfocusedTextColor = TextPrimary
+                        )
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onBatchInspectLinks(batchText)
+                        showBatchDialog = false
+                        batchText = ""
+                    },
+                    enabled = batchText.isNotBlank(),
+                    colors = ButtonDefaults.buttonColors(containerColor = ElectricCyan, contentColor = ObsidianDeep),
+                    modifier = Modifier.testTag("batch_links_submit_button")
+                ) {
+                    Text("Inspect & Queue", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showBatchDialog = false }) {
+                    Text("Cancel", color = TextSecondary)
+                }
+            }
+        )
     }
 }
 
@@ -561,11 +668,22 @@ private fun HeroBannerCard(
 private fun PreviewAndFormatCard(
     state: InspectionUiState.Success,
     onSelectFormat: (MediaFormatOption) -> Unit,
+    onToggleGalleryItem: (String) -> Unit,
+    onSelectAllGallery: () -> Unit,
+    onClearGallerySelection: () -> Unit,
+    onDownloadSelectedGallery: () -> Unit,
+    onDownloadAllGallery: () -> Unit,
+    onDownloadSingleGalleryItem: (MediaGalleryItem) -> Unit,
     onDownloadClick: () -> Unit
 ) {
     val info = state.result
     val selected = state.selectedFormat
     val preflight = state.preflight
+    val hasFormats = info.formats.isNotEmpty() && selected != null
+    val hasGallery = info.galleryItems.isNotEmpty()
+    var showGalleryTab by remember(info.normalizedUrl, hasFormats) {
+        mutableStateOf(!hasFormats && hasGallery)
+    }
 
     GlassCard(accentGlow = true) {
         Row(
@@ -576,15 +694,38 @@ private fun PreviewAndFormatCard(
                 modifier = Modifier
                     .size(56.dp)
                     .clip(RoundedCornerShape(14.dp))
-                    .background(if (selected.hasVideo) ElectricCyanDim else NeonIris.copy(alpha = 0.2f)),
+                    .background(
+                        when {
+                            !hasFormats && hasGallery -> MintSignal.copy(alpha = 0.16f)
+                            selected?.hasVideo == true -> ElectricCyanDim
+                            else -> NeonIris.copy(alpha = 0.2f)
+                        }
+                    ),
                 contentAlignment = Alignment.Center
             ) {
-                Icon(
-                    imageVector = if (selected.hasVideo) Icons.Rounded.VideoFile else Icons.Rounded.AudioFile,
-                    contentDescription = null,
-                    tint = if (selected.hasVideo) ElectricCyan else NeonIris,
-                    modifier = Modifier.size(28.dp)
-                )
+                if (info.thumbnailUrl.isNotBlank()) {
+                    AsyncImage(
+                        model = info.thumbnailUrl,
+                        contentDescription = info.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    Icon(
+                        imageVector = when {
+                            !hasFormats && hasGallery -> Icons.Rounded.Image
+                            selected?.hasVideo == true -> Icons.Rounded.VideoFile
+                            else -> Icons.Rounded.AudioFile
+                        },
+                        contentDescription = null,
+                        tint = when {
+                            !hasFormats && hasGallery -> MintSignal
+                            selected?.hasVideo == true -> ElectricCyan
+                            else -> NeonIris
+                        },
+                        modifier = Modifier.size(28.dp)
+                    )
+                }
             }
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
@@ -594,96 +735,164 @@ private fun PreviewAndFormatCard(
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
-                Text(
-                    text = "${info.sourceName} • ${formatDuration(info.durationSec)}",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = TextSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "${info.sourceName} • ${if (info.durationSec > 0) formatDuration(info.durationSec) else info.mediaKind.replaceFirstChar { it.uppercase() }}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (hasGallery) {
+                        StatusPill(
+                            text = "${info.galleryItems.size} ${if (info.galleryItems.size == 1) "photo" else "photos"}",
+                            tone = PillTone.MINT
+                        )
+                    }
+                }
             }
         }
 
-        Spacer(modifier = Modifier.height(14.dp))
-
-        Text(
-            text = "Format & Stream Mode",
-            style = MaterialTheme.typography.labelLarge,
-            color = TextSecondary
-        )
-        Spacer(modifier = Modifier.height(8.dp))
-
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            info.formats.forEach { fmt ->
-                val isSelected = fmt.formatId == selected.formatId
+        if (hasFormats && hasGallery) {
+            Spacer(modifier = Modifier.height(12.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FilterChip(
-                    selected = isSelected,
-                    onClick = { onSelectFormat(fmt) },
-                    label = {
-                        Text(
-                            text = if (fmt.requiresMerge) "${fmt.label} · Merge" else fmt.label,
-                            style = MaterialTheme.typography.labelMedium
-                        )
-                    },
-                    leadingIcon = if (fmt.requiresMerge) {
-                        {
-                            Icon(
-                                imageVector = Icons.Rounded.Merge,
-                                contentDescription = "Requires merge",
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
-                    } else null,
+                    selected = !showGalleryTab,
+                    onClick = { showGalleryTab = false },
+                    label = { Text("Formats (${info.formats.size})") },
+                    leadingIcon = { Icon(Icons.Rounded.VideoFile, contentDescription = null, modifier = Modifier.size(16.dp)) },
                     colors = FilterChipDefaults.filterChipColors(
                         selectedContainerColor = ElectricCyanDim,
                         selectedLabelColor = ElectricCyan,
-                        selectedLeadingIconColor = AmberHold,
+                        selectedLeadingIconColor = ElectricCyan,
                         containerColor = SlateElevated,
                         labelColor = TextSecondary
                     ),
                     border = FilterChipDefaults.filterChipBorder(
                         enabled = true,
-                        selected = isSelected,
+                        selected = !showGalleryTab,
                         borderColor = FrostHairline,
                         selectedBorderColor = ElectricCyan.copy(alpha = 0.55f)
                     ),
-                    modifier = Modifier.height(48.dp)
+                    modifier = Modifier.height(48.dp).testTag("preview_tab_formats")
+                )
+                FilterChip(
+                    selected = showGalleryTab,
+                    onClick = { showGalleryTab = true },
+                    label = { Text("Photos (${info.galleryItems.size})") },
+                    leadingIcon = { Icon(Icons.Rounded.Collections, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = MintSignal.copy(alpha = 0.18f),
+                        selectedLabelColor = MintSignal,
+                        selectedLeadingIconColor = MintSignal,
+                        containerColor = SlateElevated,
+                        labelColor = TextSecondary
+                    ),
+                    border = FilterChipDefaults.filterChipBorder(
+                        enabled = true,
+                        selected = showGalleryTab,
+                        borderColor = FrostHairline,
+                        selectedBorderColor = MintSignal.copy(alpha = 0.55f)
+                    ),
+                    modifier = Modifier.height(48.dp).testTag("preview_tab_photos")
                 )
             }
         }
 
         Spacer(modifier = Modifier.height(14.dp))
 
-        StoragePreflightBar(preflight = preflight)
-
-        Spacer(modifier = Modifier.height(14.dp))
-
-        Button(
-            onClick = onDownloadClick,
-            enabled = preflight.hasEnoughSpace,
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(50.dp)
-                .testTag("start_download_button"),
-            shape = RoundedCornerShape(14.dp),
-            colors = ButtonDefaults.buttonColors(
-                containerColor = MintSignal,
-                contentColor = ObsidianDeep,
-                disabledContainerColor = SlateElevated,
-                disabledContentColor = TextTertiary
+        if (showGalleryTab && hasGallery) {
+            GalleryMultiSelectCard(
+                items = info.galleryItems,
+                selectedIds = state.selectedGalleryIds,
+                onToggleItem = onToggleGalleryItem,
+                onSelectAll = onSelectAllGallery,
+                onClearSelection = onClearGallerySelection,
+                onDownloadSelected = onDownloadSelectedGallery,
+                onDownloadAll = onDownloadAllGallery,
+                onDownloadSingle = onDownloadSingleGalleryItem
             )
-        ) {
-            Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(20.dp))
-            Spacer(modifier = Modifier.width(8.dp))
+        } else if (hasFormats && selected != null) {
             Text(
-                text = if (preflight.hasEnoughSpace) "Queue Download" else "Insufficient Storage",
-                fontWeight = FontWeight.Bold
+                text = "Format & Stream Mode",
+                style = MaterialTheme.typography.labelLarge,
+                color = TextSecondary
             )
+            Spacer(modifier = Modifier.height(8.dp))
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                info.formats.forEach { fmt ->
+                    val isSelected = fmt.formatId == selected.formatId
+                    FilterChip(
+                        selected = isSelected,
+                        onClick = { onSelectFormat(fmt) },
+                        label = {
+                            Text(
+                                text = if (fmt.requiresMerge) "${fmt.label} · Merge" else fmt.label,
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        },
+                        leadingIcon = if (fmt.requiresMerge) {
+                            {
+                                Icon(
+                                    imageVector = Icons.Rounded.Merge,
+                                    contentDescription = "Requires merge",
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        } else null,
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = ElectricCyanDim,
+                            selectedLabelColor = ElectricCyan,
+                            selectedLeadingIconColor = AmberHold,
+                            containerColor = SlateElevated,
+                            labelColor = TextSecondary
+                        ),
+                        border = FilterChipDefaults.filterChipBorder(
+                            enabled = true,
+                            selected = isSelected,
+                            borderColor = FrostHairline,
+                            selectedBorderColor = ElectricCyan.copy(alpha = 0.55f)
+                        ),
+                        modifier = Modifier.height(48.dp)
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+            StoragePreflightBar(preflight = preflight)
+            Spacer(modifier = Modifier.height(14.dp))
+
+            Button(
+                onClick = onDownloadClick,
+                enabled = preflight.hasEnoughSpace,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(50.dp)
+                    .testTag("start_download_button"),
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MintSignal,
+                    contentColor = ObsidianDeep,
+                    disabledContainerColor = SlateElevated,
+                    disabledContentColor = TextTertiary
+                )
+            ) {
+                Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(20.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = if (preflight.hasEnoughSpace) "Queue Download" else "Insufficient Storage",
+                    fontWeight = FontWeight.Bold
+                )
+            }
         }
     }
 }

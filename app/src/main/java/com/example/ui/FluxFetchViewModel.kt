@@ -26,6 +26,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
+import com.example.data.model.DefaultQualityPreference
+import com.example.data.model.MediaGalleryItem
+
 enum class FluxTab(val label: String) {
     HOME("Home"),
     QUEUE("Queue"),
@@ -38,8 +41,9 @@ sealed class InspectionUiState {
     data object Loading : InspectionUiState()
     data class Success(
         val result: MediaInspectionResult,
-        val selectedFormat: MediaFormatOption,
-        val preflight: StoragePreflightResult
+        val selectedFormat: MediaFormatOption?,
+        val preflight: StoragePreflightResult,
+        val selectedGalleryIds: Set<String> = emptySet()
     ) : InspectionUiState()
     data class Error(val code: FluxErrorCode, val message: String) : InspectionUiState()
 }
@@ -133,15 +137,26 @@ class FluxFetchViewModel(application: Application) : AndroidViewModel(applicatio
             _inspectionState.value = InspectionUiState.Loading
             val res = repository.inspectLink(raw)
             res.onSuccess { info ->
-                val defaultFmt = info.formats.firstOrNull()
-                if (defaultFmt == null) {
+                val defaultFmt = pickPreferredFormat(info.formats, settings.value.defaultQuality)
+                val defaultGallery = if (info.formats.isEmpty()) {
+                    info.galleryItems.map { it.id }.toSet()
+                } else {
+                    emptySet()
+                }
+                if (defaultFmt == null && info.galleryItems.isEmpty()) {
                     _inspectionState.value = InspectionUiState.Error(
                         FluxErrorCode.FORMAT_UNAVAILABLE,
-                        FluxErrorCode.FORMAT_UNAVAILABLE.guidance
+                        "No downloadable video, audio, or photo found at this link."
                     )
                 } else {
-                    val preflight = repository.storagePreflight.checkPreflight(defaultFmt.estimatedBytes)
-                    _inspectionState.value = InspectionUiState.Success(info, defaultFmt, preflight)
+                    val estBytes = defaultFmt?.estimatedBytes ?: info.galleryItems.sumOf { it.estimatedBytes }
+                    val preflight = repository.storagePreflight.checkPreflight(estBytes)
+                    _inspectionState.value = InspectionUiState.Success(
+                        result = info,
+                        selectedFormat = defaultFmt,
+                        preflight = preflight,
+                        selectedGalleryIds = defaultGallery
+                    )
                 }
             }.onFailure { err ->
                 val mapped = err as? FluxEngineException
@@ -153,16 +168,114 @@ class FluxFetchViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    private fun pickPreferredFormat(formats: List<MediaFormatOption>, prefName: String): MediaFormatOption? {
+        if (formats.isEmpty()) return null
+        val pref = runCatching { DefaultQualityPreference.valueOf(prefName) }.getOrDefault(DefaultQualityPreference.BEST_READY)
+        return when (pref) {
+            DefaultQualityPreference.AUDIO_ONLY -> formats.firstOrNull { !it.hasVideo && it.hasAudio } ?: formats.first()
+            DefaultQualityPreference.HD_1080 -> formats.firstOrNull { it.hasVideo && it.height in 900..1200 } ?: formats.first()
+            DefaultQualityPreference.SD_720 -> formats.firstOrNull { it.hasVideo && it.height in 600..800 } ?: formats.first()
+            DefaultQualityPreference.BEST_READY -> formats.firstOrNull { it.hasVideo && it.hasAudio } ?: formats.first()
+        }
+    }
+
     fun selectFormat(format: MediaFormatOption) {
         val current = _inspectionState.value as? InspectionUiState.Success ?: return
         val preflight = repository.storagePreflight.checkPreflight(format.estimatedBytes)
         _inspectionState.value = current.copy(selectedFormat = format, preflight = preflight)
     }
 
+    fun toggleGalleryItem(id: String) {
+        val current = _inspectionState.value as? InspectionUiState.Success ?: return
+        val next = current.selectedGalleryIds.toMutableSet().apply {
+            if (!add(id)) remove(id)
+        }
+        _inspectionState.value = current.copy(selectedGalleryIds = next)
+    }
+
+    fun selectAllGallery() {
+        val current = _inspectionState.value as? InspectionUiState.Success ?: return
+        _inspectionState.value = current.copy(
+            selectedGalleryIds = current.result.galleryItems.map { it.id }.toSet()
+        )
+    }
+
+    fun clearGallerySelection() {
+        val current = _inspectionState.value as? InspectionUiState.Success ?: return
+        _inspectionState.value = current.copy(selectedGalleryIds = emptySet())
+    }
+
+    fun downloadSelectedGallery() {
+        val current = _inspectionState.value as? InspectionUiState.Success ?: return
+        val picked = current.result.galleryItems.filter { it.id in current.selectedGalleryIds }
+        if (picked.isEmpty()) {
+            _snackbarMessage.value = "Select at least one photo first."
+            return
+        }
+        enqueueGalleryList(current.result, picked)
+    }
+
+    fun downloadAllGallery() {
+        val current = _inspectionState.value as? InspectionUiState.Success ?: return
+        if (current.result.galleryItems.isEmpty()) return
+        enqueueGalleryList(current.result, current.result.galleryItems)
+    }
+
+    fun downloadSingleGalleryItem(item: MediaGalleryItem) {
+        val current = _inspectionState.value as? InspectionUiState.Success ?: return
+        enqueueGalleryList(current.result, listOf(item))
+    }
+
+    private fun enqueueGalleryList(info: MediaInspectionResult, items: List<MediaGalleryItem>) {
+        viewModelScope.launch {
+            val outcome = repository.enqueueGalleryBatch(info, items)
+            val msg = buildString {
+                if (outcome.enqueuedCount > 0) append("Queued ${outcome.enqueuedCount} item(s). ")
+                if (outcome.duplicateCount > 0) append("${outcome.duplicateCount} duplicate(s) skipped. ")
+                if (outcome.storageBlockedCount > 0) append("${outcome.storageBlockedCount} blocked (low storage).")
+            }.trim().ifBlank { "Nothing queued." }
+            _snackbarMessage.value = msg
+            if (outcome.enqueuedCount > 0) {
+                _selectedTab.value = FluxTab.QUEUE
+            }
+        }
+    }
+
+    fun batchInspectAndQueue(rawMultiLinks: String) {
+        val links = urlRegex.findAll(rawMultiLinks).map { it.value }.distinct().take(15).toList()
+        if (links.isEmpty()) {
+            _snackbarMessage.value = "Paste one or more valid http/https links (one per line)."
+            return
+        }
+        viewModelScope.launch {
+            _snackbarMessage.value = "Inspecting ${links.size} link(s)..."
+            var queuedTotal = 0
+            var failedTotal = 0
+            links.forEach { link ->
+                repository.inspectLink(link).onSuccess { info ->
+                    val prefFmt = pickPreferredFormat(info.formats, settings.value.defaultQuality)
+                    if (prefFmt != null) {
+                        if (repository.enqueueDownload(info, prefFmt) is EnqueueOutcome.Enqueued) queuedTotal++
+                    } else if (info.galleryItems.isNotEmpty()) {
+                        queuedTotal += repository.enqueueGalleryBatch(info, info.galleryItems).enqueuedCount
+                    } else {
+                        failedTotal++
+                    }
+                }.onFailure { failedTotal++ }
+            }
+            _snackbarMessage.value = "Batch done: $queuedTotal queued, $failedTotal failed."
+            if (queuedTotal > 0) _selectedTab.value = FluxTab.QUEUE
+        }
+    }
+
     fun enqueueSelected() {
         val current = _inspectionState.value as? InspectionUiState.Success ?: return
+        val fmt = current.selectedFormat ?: run {
+            downloadSelectedGallery()
+            return
+        }
         viewModelScope.launch {
-            when (val outcome = repository.enqueueDownload(current.result, current.selectedFormat)) {
+            when (val outcome = repository.enqueueDownload(current.result, fmt)) {
                 is EnqueueOutcome.Enqueued -> {
                     _snackbarMessage.value = "Added to download queue."
                     _selectedTab.value = FluxTab.QUEUE
@@ -187,6 +300,7 @@ class FluxFetchViewModel(application: Application) : AndroidViewModel(applicatio
     fun cancelTask(id: Long) = viewModelScope.launch { repository.cancelTask(id) }
     fun pauseAll() = viewModelScope.launch { repository.pauseAllActive() }
     fun resumeAll() = viewModelScope.launch { repository.resumeAllPaused() }
+    fun retryAllFailed() = viewModelScope.launch { repository.retryAllFailed() }
 
     fun deleteTask(task: DownloadTaskEntity) = viewModelScope.launch {
         repository.deleteTaskAndMedia(task)
@@ -223,6 +337,10 @@ class FluxFetchViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun setManifestUrl(url: String) = viewModelScope.launch {
         repository.settingsRepository.setManifestUrl(url)
+    }
+
+    fun setDefaultQuality(pref: DefaultQualityPreference) = viewModelScope.launch {
+        repository.settingsRepository.setDefaultQuality(pref.name)
     }
 
     fun saveCookies(rawCookies: String) = viewModelScope.launch {

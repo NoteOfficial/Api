@@ -26,6 +26,7 @@ class SettingsRepository(private val context: Context) {
         val SPEED_CAP_KBPS = intPreferencesKey("speed_cap_kbps")
         val COOKIE_VAULT_ENABLED = booleanPreferencesKey("cookie_vault_enabled")
         val MANIFEST_URL = stringPreferencesKey("manifest_url")
+        val DEFAULT_QUALITY = stringPreferencesKey("default_quality")
     }
 
     val settingsFlow: Flow<AppSettings> = context.fluxSettingsDataStore.data.map { prefs ->
@@ -36,7 +37,8 @@ class SettingsRepository(private val context: Context) {
             maxConcurrency = (prefs[Keys.MAX_CONCURRENCY] ?: 2).coerceIn(1, 4),
             speedCapKbps = (prefs[Keys.SPEED_CAP_KBPS] ?: 0).coerceAtLeast(0),
             cookieVaultEnabled = prefs[Keys.COOKIE_VAULT_ENABLED] ?: false,
-            manifestUrl = prefs[Keys.MANIFEST_URL] ?: ""
+            manifestUrl = prefs[Keys.MANIFEST_URL] ?: "",
+            defaultQuality = prefs[Keys.DEFAULT_QUALITY] ?: com.example.data.model.DefaultQualityPreference.BEST_READY.name
         )
     }
 
@@ -66,5 +68,9 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setManifestUrl(url: String) {
         context.fluxSettingsDataStore.edit { it[Keys.MANIFEST_URL] = url.trim() }
+    }
+
+    suspend fun setDefaultQuality(qualityName: String) {
+        context.fluxSettingsDataStore.edit { it[Keys.DEFAULT_QUALITY] = qualityName }
     }
 }

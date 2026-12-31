@@ -9,6 +9,7 @@ import com.example.data.model.CompatibilityStatus
 import com.example.data.model.DownloadStatus
 import com.example.data.model.FluxErrorCode
 import com.example.data.model.MediaFormatOption
+import com.example.data.model.MediaGalleryItem
 import com.example.data.model.MediaInspectionResult
 import com.example.data.security.LogSanitizer
 import kotlinx.coroutines.CancellationException
@@ -170,9 +171,17 @@ class HybridExtractionEngine(
         runCatching {
             val safeUrl = normalizeUrlForDedupe(validatePublicUrl(url))
 
-            if (!isLikelyDirectMediaUrl(safeUrl) && ensurePythonStarted()) {
+            val isDirectOverride = formatId.startsWith("direct_url::")
+            val effectiveUrl = if (isDirectOverride) {
+                normalizeUrlForDedupe(validatePublicUrl(formatId.removePrefix("direct_url::")))
+            } else {
+                safeUrl
+            }
+            val isDirectImage = formatId.startsWith("img_") || isLikelyDirectImageUrl(effectiveUrl)
+
+            if (!isDirectOverride && !isDirectImage && !isLikelyDirectMediaUrl(effectiveUrl) && ensurePythonStarted()) {
                 val json = invokeChaquopyDownload(
-                    url = safeUrl,
+                    url = effectiveUrl,
                     outDir = outDir.absolutePath,
                     formatId = formatId,
                     cookieFile = cookieFile,
@@ -216,15 +225,15 @@ class HybridExtractionEngine(
                 )
             }
 
-            if (!isChaquopyAvailable && !isLikelyDirectMediaUrl(safeUrl)) {
+            if (!isDirectOverride && !isDirectImage && !isChaquopyAvailable && !isLikelyDirectMediaUrl(effectiveUrl)) {
                 throw FluxEngineException(
                     FluxErrorCode.ENGINE_OUTDATED,
-                    "This webpage requires the Chaquopy + yt-dlp build. Direct media URLs (.mp4, .m4a, .mp3, .webm) work directly here."
+                    "This webpage requires the Chaquopy + yt-dlp build. Direct media URLs (.mp4, .m4a, .mp3, .webm, .jpg, .png, .webp) work directly here."
                 )
             }
 
             downloadDirectWithRetry(
-                url = safeUrl,
+                url = effectiveUrl,
                 preferredExt = preferredExt,
                 preferredTitle = preferredTitle,
                 tempPartFile = tempPartFile,
@@ -347,10 +356,13 @@ class HybridExtractionEngine(
                 )
             }
 
+            val isImageMime = contentType.startsWith("image/")
             val isMediaMime = contentType.startsWith("video/") ||
                 contentType.startsWith("audio/") ||
+                isImageMime ||
                 contentType == "application/octet-stream"
             val directByUrl = isLikelyDirectMediaUrl(safeUrl)
+            val directImgByUrl = isLikelyDirectImageUrl(safeUrl)
 
             if (!resp.isSuccessful || (!isMediaMime && !directByUrl)) {
                 val lowerUrl = safeUrl.lowercase(Locale.US)
@@ -363,7 +375,7 @@ class HybridExtractionEngine(
                 }
                 throw FluxEngineException(
                     FluxErrorCode.ENGINE_OUTDATED,
-                    "This webpage requires the Chaquopy + yt-dlp CI build. Direct media URLs (.mp4, .m4a, .mp3, .webm) work directly here.",
+                    "This webpage requires the Chaquopy + yt-dlp build. Direct media URLs (.mp4, .m4a, .mp3, .webm, .jpg, .png, .webp) work directly here.",
                     "Content-Type: ${contentType.ifBlank { "unknown" }} (HTTP ${resp.code})"
                 )
             }
@@ -374,8 +386,13 @@ class HybridExtractionEngine(
                 .orEmpty()
             val inferredExt = MimeTypeMap.getSingleton()
                 .getExtensionFromMimeType(contentType)
+                ?.let { if (it == "jpeg") "jpg" else it }
                 ?: lastSegment.substringAfterLast('.', "").takeIf { it.length in 2..5 }
-                ?: if (contentType.startsWith("audio/")) "m4a" else "mp4"
+                ?: when {
+                    isImageMime || directImgByUrl -> "jpg"
+                    contentType.startsWith("audio/") -> "m4a"
+                    else -> "mp4"
+                }
 
             val title = lastSegment
                 .substringBeforeLast('.')
@@ -384,7 +401,44 @@ class HybridExtractionEngine(
                 .trim()
                 .ifBlank { "Media from $host" }
 
-            val isAudioOnly = contentType.startsWith("audio/") || inferredExt in setOf("mp3", "m4a", "wav", "ogg", "aac", "flac")
+            val isImage = isImageMime || directImgByUrl
+            val isAudioOnly = !isImage && (contentType.startsWith("audio/") || inferredExt in setOf("mp3", "m4a", "wav", "ogg", "aac", "flac"))
+            val resolvedMime = contentType.ifBlank {
+                when {
+                    isImage -> MimeTypeMap.getSingleton().getMimeTypeFromExtension(inferredExt) ?: "image/jpeg"
+                    isAudioOnly -> "audio/mp4"
+                    else -> "video/mp4"
+                }
+            }
+
+            if (isImage) {
+                val galleryItem = MediaGalleryItem(
+                    id = "img_1",
+                    url = safeUrl,
+                    previewUrl = safeUrl,
+                    label = "Original ${inferredExt.uppercase(Locale.US)}",
+                    ext = inferredExt,
+                    estimatedBytes = contentLength,
+                    isVideo = false,
+                    isThumbnail = false,
+                    referer = "https://$host/"
+                )
+                return MediaInspectionResult(
+                    normalizedUrl = safeUrl,
+                    title = title,
+                    uploader = host,
+                    sourceName = host.removePrefix("www."),
+                    durationSec = 0,
+                    thumbnailUrl = safeUrl,
+                    mimeType = resolvedMime,
+                    engineLabel = engineName,
+                    formats = emptyList(),
+                    isDirectStream = true,
+                    mediaKind = "image",
+                    galleryItems = listOf(galleryItem)
+                )
+            }
+
             val primaryFormat = MediaFormatOption(
                 formatId = if (isAudioOnly) "direct_audio_$inferredExt" else "direct_video_$inferredExt",
                 label = buildString {
@@ -406,10 +460,11 @@ class HybridExtractionEngine(
                 sourceName = host.removePrefix("www."),
                 durationSec = 0,
                 thumbnailUrl = "",
-                mimeType = contentType.ifBlank { if (isAudioOnly) "audio/mp4" else "video/mp4" },
+                mimeType = resolvedMime,
                 engineLabel = engineName,
                 formats = listOf(primaryFormat),
-                isDirectStream = true
+                isDirectStream = true,
+                mediaKind = if (isAudioOnly) "audio" else "video"
             )
         }
     }
@@ -464,7 +519,14 @@ class HybridExtractionEngine(
         tempPartFile.parentFile?.mkdirs()
         val existingBytes = if (tempPartFile.exists()) tempPartFile.length() else 0L
 
-        val reqBuilder = Request.Builder().url(url).get()
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .header(
+                "User-Agent",
+                "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36"
+            )
+            .get()
+        inferCdnReferer(url)?.let { reqBuilder.header("Referer", it) }
         if (existingBytes > 0L) {
             reqBuilder.addHeader("Range", "bytes=$existingBytes-")
         }
@@ -550,14 +612,19 @@ class HybridExtractionEngine(
                 }
             }
 
-            val finalFile = finalizePartFile(tempPartFile, preferredExt)
             val resolvedMime = contentType.ifBlank {
                 MimeTypeMap.getSingleton().getMimeTypeFromExtension(preferredExt) ?: "video/mp4"
             }
+            val resolvedExt = MimeTypeMap.getSingleton()
+                .getExtensionFromMimeType(resolvedMime)
+                ?.let { if (it == "jpeg") "jpg" else it }
+                ?.takeIf { it.isNotBlank() }
+                ?: preferredExt
+            val finalFile = finalizePartFile(tempPartFile, resolvedExt)
             return EngineDownloadResult(
                 file = finalFile,
                 title = preferredTitle,
-                ext = preferredExt,
+                ext = resolvedExt,
                 mimeType = resolvedMime,
                 bytesWritten = finalFile.length()
             )
@@ -649,17 +716,43 @@ class HybridExtractionEngine(
                 )
             }
         }
+        val galleryArray = obj.optJSONArray("galleryItems")
+        val galleryItems = mutableListOf<MediaGalleryItem>()
+        if (galleryArray != null) {
+            for (i in 0 until galleryArray.length()) {
+                val g = galleryArray.getJSONObject(i)
+                val gUrl = g.optString("url", "")
+                if (gUrl.isBlank()) continue
+                galleryItems.add(
+                    MediaGalleryItem(
+                        id = g.optString("id", "img_${i + 1}"),
+                        url = gUrl,
+                        previewUrl = g.optString("previewUrl", gUrl).ifBlank { gUrl },
+                        label = g.optString("label", "Photo ${i + 1}"),
+                        ext = g.optString("ext", "jpg").ifBlank { "jpg" },
+                        width = g.optInt("width", 0),
+                        height = g.optInt("height", 0),
+                        estimatedBytes = g.optLong("estimatedBytes", 0L),
+                        isVideo = g.optBoolean("isVideo", false),
+                        isThumbnail = g.optBoolean("isThumbnail", false),
+                        referer = g.optString("referer", "")
+                    )
+                )
+            }
+        }
         return MediaInspectionResult(
             normalizedUrl = obj.optString("url", fallbackUrl),
             title = obj.optString("title", "Untitled Media"),
             uploader = obj.optString("uploader", "Unknown"),
             sourceName = obj.optString("sourceName", "Web"),
             durationSec = obj.optInt("durationSec", 0),
-            thumbnailUrl = obj.optString("thumbnailUrl", ""),
-            mimeType = "video/mp4",
+            thumbnailUrl = obj.optString("thumbnailUrl", galleryItems.firstOrNull()?.previewUrl.orEmpty()),
+            mimeType = if (formats.isEmpty() && galleryItems.isNotEmpty() && !galleryItems.first().isVideo) "image/jpeg" else "video/mp4",
             engineLabel = "Chaquopy + yt-dlp ${obj.optString("engineVersion", "")}".trim(),
             formats = formats,
-            isDirectStream = false
+            isDirectStream = false,
+            mediaKind = obj.optString("mediaKind", if (galleryItems.size > 1 && formats.isEmpty()) "carousel" else "video"),
+            galleryItems = galleryItems
         )
     }
 
@@ -678,8 +771,27 @@ class HybridExtractionEngine(
         return DIRECT_EXTENSIONS.any { path.endsWith(".$it") }
     }
 
+    private fun isLikelyDirectImageUrl(url: String): Boolean {
+        val path = url.substringBefore('?').substringBefore('#').lowercase(Locale.US)
+        return DIRECT_IMAGE_EXTENSIONS.any { path.endsWith(".$it") }
+    }
+
     companion object {
-        private val DIRECT_EXTENSIONS = setOf("mp4", "m4v", "mov", "webm", "mkv", "mp3", "m4a", "aac", "ogg", "wav", "flac")
+        private val DIRECT_IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp", "gif", "avif", "bmp")
+        private val DIRECT_EXTENSIONS = setOf("mp4", "m4v", "mov", "webm", "mkv", "mp3", "m4a", "aac", "ogg", "wav", "flac") + DIRECT_IMAGE_EXTENSIONS
+
+        fun isDirectImageExtension(ext: String): Boolean = ext.lowercase(Locale.US) in DIRECT_IMAGE_EXTENSIONS
+
+        private fun inferCdnReferer(url: String): String? {
+            val host = runCatching { URI(url).host?.lowercase(Locale.US).orEmpty() }.getOrDefault("")
+            return when {
+                host.contains("cdninstagram") || host.contains("instagram") -> "https://www.instagram.com/"
+                host.contains("fbcdn") || host.contains("facebook") -> "https://www.facebook.com/"
+                host.contains("tiktokcdn") || host.contains("tiktok") -> "https://www.tiktok.com/"
+                host.contains("ytimg") || host.contains("youtube") -> "https://www.youtube.com/"
+                else -> null
+            }
+        }
 
         /**
          * Normalizes URL casing, removes #fragment, and trims trailing root slashes for accurate deduplication.

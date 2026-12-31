@@ -80,9 +80,11 @@ fun QueueScreen(
     onCancel: (Long) -> Unit,
     onPauseAll: () -> Unit,
     onResumeAll: () -> Unit,
+    onRetryFailed: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val activeCount = tasks.count { it.statusEnum.isActive }
+    val failedCount = tasks.count { it.statusEnum == DownloadStatus.FAILED }
     val pausedOrFailedCount = tasks.count {
         it.statusEnum == DownloadStatus.PAUSED || it.statusEnum == DownloadStatus.FAILED
     }
@@ -233,6 +235,22 @@ fun QueueScreen(
                             Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(6.dp))
                             Text("Resume All")
+                        }
+                    }
+                    if (failedCount > 0) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        OutlinedButton(
+                            onClick = onRetryFailed,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("retry_failed_button"),
+                            border = BorderStroke(1.dp, AmberHold.copy(alpha = 0.55f)),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = AmberHold)
+                        ) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Retry Failed ($failedCount)")
                         }
                     }
                 }

@@ -155,9 +155,9 @@ def map_error_code(error_message: str) -> Dict[str, Any]:
     elif re.search(r"\b(no space left|enospc|disk full|out of space|storage full)\b", msg):
         code = ERROR_STORAGE_FULL
         user_msg = "Not enough free storage space for download and merge."
-    elif re.search(r"\b(requested format|format (?:is )?not available|no video formats)\b", msg):
+    elif re.search(r"\b(requested format|format (?:is )?not available|no video formats|no video in this post|there is no video)\b", msg):
         code = ERROR_FORMAT_UNAVAILABLE
-        user_msg = "The selected format is no longer available for this link."
+        user_msg = "No video format found for this link; checking photos and gallery media."
     elif re.search(r"\b(unsupported url|unable to extract|extractor|nsig|signature extraction|engine_outdated)\b", msg):
         code = ERROR_ENGINE_OUTDATED
         user_msg = "The site layout changed or this link requires an updated yt-dlp build."
@@ -348,21 +348,132 @@ def fetch_info(url: str, cookie_file: Optional[str] = None) -> str:
             reverse=True,
         )
 
+        gallery_items: List[Dict[str, Any]] = []
+        try:
+            import media_images  # type: ignore
+
+            yt_id = media_images.extract_youtube_id(safe_url)
+            if yt_id:
+                gallery_items = media_images.parse_youtube_thumbnails(
+                    yt_id, verify_head=True, url_validator=validate_public_url
+                )
+            elif info.get("thumbnail"):
+                gallery_items = [
+                    media_images._make_item(
+                        str(info.get("thumbnail")),
+                        1,
+                        label="Cover / Thumbnail",
+                        is_thumbnail=True,
+                        referer=safe_url,
+                    )
+                ]
+        except Exception:
+            if info.get("thumbnail"):
+                gallery_items = [{
+                    "id": "img_1",
+                    "url": str(info.get("thumbnail")),
+                    "previewUrl": str(info.get("thumbnail")),
+                    "label": "Cover / Thumbnail",
+                    "ext": "jpg",
+                    "width": 0,
+                    "height": 0,
+                    "estimatedBytes": 0,
+                    "isVideo": False,
+                    "isThumbnail": True,
+                    "referer": safe_url,
+                }]
+
         return json.dumps({
             "ok": True,
             "url": safe_url,
             "title": sanitize_filename(info.get("title") or "Untitled Media"),
             "uploader": str(info.get("uploader") or info.get("channel") or "Unknown source")[:80],
             "durationSec": int(info.get("duration") or 0),
-            "thumbnailUrl": str(info.get("thumbnail") or ""),
+            "thumbnailUrl": str(info.get("thumbnail") or (gallery_items[0]["url"] if gallery_items else "")),
             "sourceName": str(info.get("extractor_key") or urlparse(safe_url).netloc or "Web"),
             "engineVersion": get_engine_version(),
+            "mediaKind": "mixed" if gallery_items else "video",
             "formats": formats_out[:12],
+            "galleryItems": gallery_items,
         })
     except Exception as exc:
         err = map_error_code(str(exc))
+        # Automatically fall back to photo / carousel / public OG extractor when yt-dlp
+        # fails on photo posts (Instagram /p/, TikTok /photo/, Facebook /share/p/, web pages).
+        if err["errorCode"] in (ERROR_FORMAT_UNAVAILABLE, ERROR_AUTH_REQUIRED, ERROR_ENGINE_OUTDATED):
+            try:
+                import media_images  # type: ignore
+
+                img_payload = json.loads(
+                    media_images.extract_media_items(
+                        safe_url,
+                        cookie_file=cookie_file or None,
+                        url_validator=validate_public_url,
+                    )
+                )
+                if img_payload.get("ok") and img_payload.get("items"):
+                    items = img_payload["items"]
+                    formats_fallback: List[Dict[str, Any]] = []
+                    # Expose any embedded videos as regular format choices too
+                    for it in items:
+                        if it.get("isVideo"):
+                            formats_fallback.append({
+                                "formatId": f"direct_url::{it['url']}",
+                                "label": f"{it.get('label') or 'Video'} MP4 • Direct",
+                                "ext": it.get("ext") or "mp4",
+                                "height": int(it.get("height") or 0),
+                                "bitrateKbps": 0,
+                                "estimatedBytes": int(it.get("estimatedBytes") or 0),
+                                "hasVideo": True,
+                                "hasAudio": True,
+                                "requiresMerge": False,
+                            })
+                    # Expose TikTok slideshow background music if present
+                    audio_url = img_payload.get("audioUrl") or ""
+                    if audio_url:
+                        formats_fallback.append({
+                            "formatId": f"direct_url::{audio_url}",
+                            "label": "Slideshow Audio MP3 • Direct",
+                            "ext": "mp3",
+                            "height": 0,
+                            "bitrateKbps": 0,
+                            "estimatedBytes": 0,
+                            "hasVideo": False,
+                            "hasAudio": True,
+                            "requiresMerge": False,
+                        })
+                    first_thumb = next((x["url"] for x in items if not x.get("isVideo")), "")
+                    return json.dumps({
+                        "ok": True,
+                        "url": img_payload.get("url") or safe_url,
+                        "title": sanitize_filename(img_payload.get("title") or "FluxFetch Photos"),
+                        "uploader": str(img_payload.get("uploader") or "Web")[:80],
+                        "durationSec": 0,
+                        "thumbnailUrl": first_thumb,
+                        "sourceName": str(img_payload.get("sourceName") or "Web"),
+                        "engineVersion": get_engine_version(),
+                        "mediaKind": img_payload.get("mediaKind") or ("carousel" if len(items) > 1 else "image"),
+                        "formats": formats_fallback,
+                        "galleryItems": items,
+                    })
+                elif img_payload.get("errorCode") == ERROR_AUTH_REQUIRED:
+                    img_payload["sanitizedDetail"] = err.get("sanitizedDetail", "")
+                    return json.dumps(img_payload)
+            except Exception:
+                pass
         err["ok"] = False
         return json.dumps(err)
+
+
+def extract_gallery(url: str, cookie_file: Optional[str] = None) -> str:
+    """Dedicated entrypoint for extracting photos, carousels, slideshows, and thumbnails."""
+    import media_images  # type: ignore
+
+    return media_images.extract_media_items(
+        url,
+        cookie_file=cookie_file or None,
+        url_validator=validate_public_url,
+    )
 
 
 def download_media(
