@@ -66,6 +66,54 @@ def _load_cookies(cookie_file: Optional[str]) -> Optional[http.cookiejar.Mozilla
         jar.load(cookie_file, ignore_discard=True, ignore_expires=True)
         return jar
     except Exception:
+        pass
+
+    # Fallback parser for Netscape lines missing header or containing #HttpOnly_ / stray blank lines
+    try:
+        loaded = 0
+        with open(cookie_file, "r", encoding="utf-8", errors="replace") as fh:
+            for raw_line in fh:
+                line = raw_line.rstrip("\r\n")
+                if line.startswith("#HttpOnly_"):
+                    line = line[len("#HttpOnly_"):]
+                elif not line.strip() or line.lstrip().startswith("#"):
+                    continue
+                parts = line.split("\t")
+                if len(parts) < 7:
+                    continue
+                domain, flag, path, secure_str, expires_str, name, value = parts[:7]
+                domain = domain.strip()
+                name = name.strip()
+                if not domain or not name or "." not in domain:
+                    continue
+                try:
+                    expires_val = int(float(expires_str.strip())) if expires_str.strip() else 0
+                except ValueError:
+                    expires_val = 0
+                domain_specified = flag.strip().upper() == "TRUE" or domain.startswith(".")
+                cookie = http.cookiejar.Cookie(
+                    version=0,
+                    name=name,
+                    value=value,
+                    port=None,
+                    port_specified=False,
+                    domain=domain,
+                    domain_specified=domain_specified,
+                    domain_initial_dot=domain.startswith("."),
+                    path=path.strip() or "/",
+                    path_specified=True,
+                    secure=secure_str.strip().upper() == "TRUE",
+                    expires=expires_val if expires_val > 0 else None,
+                    discard=expires_val <= 0,
+                    comment=None,
+                    comment_url=None,
+                    rest={},
+                    rfc2109=False,
+                )
+                jar.set_cookie(cookie)
+                loaded += 1
+        return jar if loaded > 0 else None
+    except Exception:
         return None
 
 

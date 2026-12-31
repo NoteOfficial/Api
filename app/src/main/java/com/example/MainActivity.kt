@@ -118,6 +118,7 @@ private fun FluxFetchRoot(viewModel: FluxFetchViewModel) {
     val libraryFilter by viewModel.libraryFilter.collectAsStateWithLifecycle()
     val guardStatus by viewModel.guardStatus.collectAsStateWithLifecycle()
     val vaultSummary by viewModel.vaultSummary.collectAsStateWithLifecycle()
+    val vaultHealth by viewModel.vaultHealth.collectAsStateWithLifecycle()
     val tempUsageBytes by viewModel.tempUsageBytes.collectAsStateWithLifecycle()
     val compatibilityStatus by viewModel.compatibilityStatus.collectAsStateWithLifecycle()
     val isCheckingManifest by viewModel.isCheckingManifest.collectAsStateWithLifecycle()
@@ -250,12 +251,16 @@ private fun FluxFetchRoot(viewModel: FluxFetchViewModel) {
                             FluxTab.VAULT -> VaultSettingsScreen(
                                 settings = settings,
                                 vaultSummary = vaultSummary,
+                                vaultHealth = vaultHealth,
                                 tempUsageBytes = tempUsageBytes,
                                 compatibilityStatus = compatibilityStatus,
                                 isCheckingManifest = isCheckingManifest,
                                 logs = logs,
                                 onToggleCookieVault = viewModel::setCookieVaultEnabled,
                                 onSaveCookies = viewModel::saveCookies,
+                                onMergeCapturedCookies = viewModel::mergeCapturedPlatformCookies,
+                                onVerifyVault = viewModel::verifyVaultHealth,
+                                onUpdateProfileName = viewModel::setVaultProfileName,
                                 onClearCookies = viewModel::clearCookies,
                                 onConcurrencyChange = viewModel::setMaxConcurrency,
                                 onSpeedCapChange = viewModel::setSpeedCapKbps,

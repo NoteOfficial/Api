@@ -18,7 +18,10 @@ import com.example.data.model.MediaInspectionResult
 import com.example.data.model.StoragePreflightResult
 import com.example.data.model.formatBytes
 import com.example.data.repository.EnqueueOutcome
+import com.example.data.security.CookiePlatform
 import com.example.data.security.LogSanitizer
+import com.example.data.security.NormalizedCookie
+import com.example.data.security.VaultHealthReport
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -72,6 +75,9 @@ class FluxFetchViewModel(application: Application) : AndroidViewModel(applicatio
     private val _vaultSummary = MutableStateFlow("Empty")
     val vaultSummary: StateFlow<String> = _vaultSummary.asStateFlow()
 
+    private val _vaultHealth = MutableStateFlow(VaultHealthReport())
+    val vaultHealth: StateFlow<VaultHealthReport> = _vaultHealth.asStateFlow()
+
     private val _isCheckingManifest = MutableStateFlow(false)
     val isCheckingManifest: StateFlow<Boolean> = _isCheckingManifest.asStateFlow()
 
@@ -98,7 +104,9 @@ class FluxFetchViewModel(application: Application) : AndroidViewModel(applicatio
 
     init {
         viewModelScope.launch {
-            _vaultSummary.value = repository.cookieVault.getMaskedSummary()
+            val health = repository.cookieVault.getVaultHealth()
+            _vaultHealth.value = health
+            _vaultSummary.value = health.summary
             repository.refreshSystemStatus()
         }
     }
@@ -343,17 +351,64 @@ class FluxFetchViewModel(application: Application) : AndroidViewModel(applicatio
         repository.settingsRepository.setDefaultQuality(pref.name)
     }
 
-    fun saveCookies(rawCookies: String) = viewModelScope.launch {
-        repository.cookieVault.saveCookies(rawCookies).onSuccess { summary ->
-            _vaultSummary.value = summary
-            _snackbarMessage.value = "Cookie Vault updated (encrypted via Android Keystore)."
-        }.onFailure {
-            _snackbarMessage.value = "Could not save cookies securely."
+    fun setVaultProfileName(name: String) = viewModelScope.launch {
+        repository.settingsRepository.setVaultProfileName(name)
+        _snackbarMessage.value = "Vault profile updated."
+    }
+
+    fun saveCookies(
+        rawCookies: String,
+        defaultDomain: String? = null,
+        mergeWithExisting: Boolean = false
+    ) = viewModelScope.launch {
+        repository.cookieVault.saveCookies(rawCookies, defaultDomain, mergeWithExisting).onSuccess { health ->
+            _vaultHealth.value = health
+            _vaultSummary.value = health.summary
+            if (health.entryCount > 0) {
+                repository.settingsRepository.setCookieVaultEnabled(true)
+            }
+            _snackbarMessage.value = if (health.entryCount > 0) {
+                "Vault saved (${health.detectedFormat}: ${health.activeEntryCount} active)."
+            } else {
+                "Cookie Vault cleared."
+            }
+        }.onFailure { err ->
+            _snackbarMessage.value = err.message ?: "Could not save cookies securely."
+        }
+    }
+
+    fun mergeCapturedPlatformCookies(
+        platform: CookiePlatform,
+        entries: List<NormalizedCookie>
+    ) = viewModelScope.launch {
+        repository.cookieVault.mergePlatformCookies(platform, entries).onSuccess { health ->
+            _vaultHealth.value = health
+            _vaultSummary.value = health.summary
+            repository.settingsRepository.setCookieVaultEnabled(true)
+            _snackbarMessage.value = "${platform.displayName} session encrypted into ${settings.value.vaultProfileName} Vault."
+        }.onFailure { err ->
+            _snackbarMessage.value = err.message ?: "Could not save ${platform.displayName} session."
+        }
+    }
+
+    fun verifyVaultHealth() = viewModelScope.launch {
+        val health = repository.cookieVault.getVaultHealth()
+        _vaultHealth.value = health
+        _vaultSummary.value = health.summary
+        val ready = health.platformStatuses.filter { it.cookieCount > 0 }.joinToString(", ") {
+            "${it.platform.displayName} (${it.cookieCount}${if (it.expiredCount > 0) ", ${it.expiredCount} exp" else ""})"
+        }
+        _snackbarMessage.value = when {
+            health.entryCount == 0 -> "Vault is empty. Use Sign In & Capture or Import File."
+            health.expiredCount > 0 -> "Vault check: ${health.activeEntryCount} active, ${health.expiredCount} expired — refresh expired site."
+            else -> "Vault OK: $ready"
         }
     }
 
     fun clearCookies() = viewModelScope.launch {
         repository.cookieVault.clear()
+        repository.settingsRepository.setCookieVaultEnabled(false)
+        _vaultHealth.value = VaultHealthReport()
         _vaultSummary.value = "Empty"
         _snackbarMessage.value = "Cookie Vault cleared."
     }

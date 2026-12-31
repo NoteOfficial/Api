@@ -27,6 +27,7 @@ class SettingsRepository(private val context: Context) {
         val COOKIE_VAULT_ENABLED = booleanPreferencesKey("cookie_vault_enabled")
         val MANIFEST_URL = stringPreferencesKey("manifest_url")
         val DEFAULT_QUALITY = stringPreferencesKey("default_quality")
+        val VAULT_PROFILE_NAME = stringPreferencesKey("vault_profile_name")
     }
 
     val settingsFlow: Flow<AppSettings> = context.fluxSettingsDataStore.data.map { prefs ->
@@ -38,7 +39,8 @@ class SettingsRepository(private val context: Context) {
             speedCapKbps = (prefs[Keys.SPEED_CAP_KBPS] ?: 0).coerceAtLeast(0),
             cookieVaultEnabled = prefs[Keys.COOKIE_VAULT_ENABLED] ?: false,
             manifestUrl = prefs[Keys.MANIFEST_URL] ?: "",
-            defaultQuality = prefs[Keys.DEFAULT_QUALITY] ?: com.example.data.model.DefaultQualityPreference.BEST_READY.name
+            defaultQuality = prefs[Keys.DEFAULT_QUALITY] ?: com.example.data.model.DefaultQualityPreference.BEST_READY.name,
+            vaultProfileName = prefs[Keys.VAULT_PROFILE_NAME]?.takeIf { it.isNotBlank() } ?: "Fu X Eren"
         )
     }
 
@@ -72,5 +74,10 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setDefaultQuality(qualityName: String) {
         context.fluxSettingsDataStore.edit { it[Keys.DEFAULT_QUALITY] = qualityName }
+    }
+
+    suspend fun setVaultProfileName(name: String) {
+        val cleaned = name.trim().take(40).ifBlank { "Fu X Eren" }
+        context.fluxSettingsDataStore.edit { it[Keys.VAULT_PROFILE_NAME] = cleaned }
     }
 }

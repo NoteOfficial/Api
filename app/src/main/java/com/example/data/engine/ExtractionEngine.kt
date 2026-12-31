@@ -11,6 +11,7 @@ import com.example.data.model.FluxErrorCode
 import com.example.data.model.MediaFormatOption
 import com.example.data.model.MediaGalleryItem
 import com.example.data.model.MediaInspectionResult
+import com.example.data.security.CookieFormatter
 import com.example.data.security.LogSanitizer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -151,7 +152,7 @@ class HybridExtractionEngine(
                     }
                 }
 
-                inspectDirectHttp(safeUrl)
+                inspectDirectHttp(safeUrl, cookieFile)
             }
         }
 
@@ -238,6 +239,7 @@ class HybridExtractionEngine(
                 preferredTitle = preferredTitle,
                 tempPartFile = tempPartFile,
                 speedCapKbps = speedCapKbps,
+                cookieFile = cookieFile,
                 cancelFlagFile = cancelFlagFile,
                 onProgress = onProgress
             )
@@ -300,12 +302,15 @@ class HybridExtractionEngine(
             }
         }
 
-    private fun inspectDirectHttp(safeUrl: String): MediaInspectionResult {
+    private fun inspectDirectHttp(safeUrl: String, cookieFile: File? = null): MediaInspectionResult {
         val uri = Uri.parse(safeUrl)
         val host = uri.host ?: "Web"
 
+        val headReqBuilder = Request.Builder().url(safeUrl).head()
+        inferCdnReferer(safeUrl)?.let { headReqBuilder.header("Referer", it) }
+        attachScopedCookies(headReqBuilder, safeUrl, cookieFile)
         val headResponse = try {
-            httpClient.newCall(Request.Builder().url(safeUrl).head().build()).execute()
+            httpClient.newCall(headReqBuilder.build()).execute()
         } catch (io: IOException) {
             throw FluxEngineException(
                 FluxErrorCode.NETWORK_DROP,
@@ -475,6 +480,7 @@ class HybridExtractionEngine(
         preferredTitle: String,
         tempPartFile: File,
         speedCapKbps: Int,
+        cookieFile: File?,
         cancelFlagFile: File?,
         onProgress: suspend (EngineProgress) -> Unit
     ): EngineDownloadResult {
@@ -482,7 +488,7 @@ class HybridExtractionEngine(
         val maxAttempts = 3
         while (true) {
             try {
-                return downloadDirectStream(url, preferredExt, preferredTitle, tempPartFile, speedCapKbps, cancelFlagFile, onProgress)
+                return downloadDirectStream(url, preferredExt, preferredTitle, tempPartFile, speedCapKbps, cookieFile, cancelFlagFile, onProgress)
             } catch (ce: CancellationException) {
                 throw ce
             } catch (fe: FluxEngineException) {
@@ -513,6 +519,7 @@ class HybridExtractionEngine(
         preferredTitle: String,
         tempPartFile: File,
         speedCapKbps: Int,
+        cookieFile: File?,
         cancelFlagFile: File?,
         onProgress: suspend (EngineProgress) -> Unit
     ): EngineDownloadResult {
@@ -527,6 +534,7 @@ class HybridExtractionEngine(
             )
             .get()
         inferCdnReferer(url)?.let { reqBuilder.header("Referer", it) }
+        attachScopedCookies(reqBuilder, url, cookieFile)
         if (existingBytes > 0L) {
             reqBuilder.addHeader("Range", "bytes=$existingBytes-")
         }
@@ -832,6 +840,14 @@ class HybridExtractionEngine(
             return trimmed
         }
 
+        fun attachScopedCookies(reqBuilder: Request.Builder, url: String, cookieFile: File?) {
+            if (cookieFile == null || !cookieFile.isFile) return
+            val raw = runCatching { cookieFile.readText() }.getOrNull() ?: return
+            val header = CookieFormatter.buildCookieHeaderForUrl(raw, url) ?: return
+            reqBuilder.header("Cookie", header)
+            reqBuilder.tag(File::class.java, cookieFile)
+        }
+
         private val ssrfRedirectInterceptor = Interceptor { chain ->
             val request = chain.request()
             validatePublicUrl(request.url.toString())
@@ -848,6 +864,28 @@ class HybridExtractionEngine(
             response
         }
 
+        private val scopedCookieHopInterceptor = Interceptor { chain ->
+            val request = chain.request()
+            val cookieFile = request.tag(File::class.java)
+            if (cookieFile == null || !cookieFile.isFile) {
+                val stripped = if (request.header("Cookie") != null && !"https".equals(request.url.scheme, ignoreCase = true)) {
+                    request.newBuilder().removeHeader("Cookie").build()
+                } else {
+                    request
+                }
+                return@Interceptor chain.proceed(stripped)
+            }
+            val raw = runCatching { cookieFile.readText() }.getOrNull()
+            val hopHeader = CookieFormatter.buildCookieHeaderForUrl(raw, request.url.toString())
+            val updated = request.newBuilder().apply {
+                removeHeader("Cookie")
+                if (!hopHeader.isNullOrBlank()) {
+                    header("Cookie", hopHeader)
+                }
+            }.build()
+            chain.proceed(updated)
+        }
+
         fun defaultOkHttpClient(): OkHttpClient {
             return OkHttpClient.Builder()
                 .connectTimeout(20, TimeUnit.SECONDS)
@@ -856,6 +894,7 @@ class HybridExtractionEngine(
                 .followRedirects(true)
                 .followSslRedirects(true)
                 .addInterceptor(ssrfRedirectInterceptor)
+                .addNetworkInterceptor(scopedCookieHopInterceptor)
                 .build()
         }
     }

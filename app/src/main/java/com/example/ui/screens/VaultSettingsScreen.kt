@@ -1,6 +1,8 @@
 package com.example.ui.screens
 
 import android.content.Intent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -24,12 +26,16 @@ import androidx.compose.material.icons.rounded.CheckCircleOutline
 import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.DeleteForever
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Email
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.FileOpen
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Login
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -39,6 +45,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -46,7 +53,6 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -64,9 +70,15 @@ import com.example.data.model.AppSettings
 import com.example.data.model.CompatibilityStatus
 import com.example.data.model.DiagnosticLogEntry
 import com.example.data.model.formatBytes
+import com.example.data.security.CookiePlatform
+import com.example.data.security.NormalizedCookie
+import com.example.data.security.VaultHealthReport
+import com.example.ui.components.CookieCaptureDialog
+import com.example.ui.components.CookieImportDialog
 import com.example.ui.components.GlassCard
 import com.example.ui.components.PillTone
 import com.example.ui.components.StatusPill
+import com.example.ui.components.VaultProfileEditDialog
 import com.example.ui.theme.AmberHold
 import com.example.ui.theme.CrimsonAlert
 import com.example.ui.theme.ElectricCyan
@@ -86,12 +98,16 @@ import com.example.ui.theme.TextTertiary
 fun VaultSettingsScreen(
     settings: AppSettings,
     vaultSummary: String,
+    vaultHealth: VaultHealthReport,
     tempUsageBytes: Long,
     compatibilityStatus: CompatibilityStatus,
     isCheckingManifest: Boolean,
     logs: List<DiagnosticLogEntry>,
     onToggleCookieVault: (Boolean) -> Unit,
-    onSaveCookies: (String) -> Unit,
+    onSaveCookies: (String, String?, Boolean) -> Unit,
+    onMergeCapturedCookies: (CookiePlatform, List<NormalizedCookie>) -> Unit,
+    onVerifyVault: () -> Unit,
+    onUpdateProfileName: (String) -> Unit,
     onClearCookies: () -> Unit,
     onConcurrencyChange: (Int) -> Unit,
     onSpeedCapChange: (Int) -> Unit,
@@ -109,7 +125,26 @@ fun VaultSettingsScreen(
     val context = LocalContext.current
     val visualPrefs = LocalFluxVisualPrefs.current
     var showCookieDialog by remember { mutableStateOf(false) }
+    var showProfileDialog by remember { mutableStateOf(false) }
+    var capturePlatform by remember { mutableStateOf<CookiePlatform?>(null) }
     var showChecklist by remember { mutableStateOf(false) }
+
+    val filePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                val content = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
+                if (content.isBlank()) {
+                    onNotify("Selected cookie file is empty.")
+                } else {
+                    onSaveCookies(content, null, vaultHealth.entryCount > 0)
+                }
+            }.onFailure {
+                onNotify("Could not read selected cookie file.")
+            }
+        }
+    }
 
     Column(
         modifier = modifier
@@ -151,11 +186,90 @@ fun VaultSettingsScreen(
             }
 
             Spacer(modifier = Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    StatusPill(text = "Profile: ${settings.vaultProfileName}", tone = PillTone.CYAN)
+                    if (vaultHealth.expiredCount > 0) {
+                        StatusPill(text = "${vaultHealth.expiredCount} expired", tone = PillTone.AMBER)
+                    }
+                }
+                IconButton(
+                    onClick = { showProfileDialog = true },
+                    modifier = Modifier.testTag("vault_edit_profile_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Edit,
+                        contentDescription = "Edit vault profile name",
+                        tint = ElectricCyan,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+
             Text(
-                text = "AES-256-GCM encrypted with Android Keystore inside noBackupFilesDir. Disabled by default; cookies are masked in logs and previews.",
+                text = "AES-256-GCM encrypted with Android Keystore inside noBackupFilesDir. Sign in once per platform or import Netscape/JSON cookies for accounts you own.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = TextSecondary
             )
+
+            Spacer(modifier = Modifier.height(8.dp))
+            Text("Platform Sessions", style = MaterialTheme.typography.labelLarge, color = TextSecondary)
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                vaultHealth.platformStatuses.forEach { st ->
+                    val tone = when {
+                        st.cookieCount > 0 && st.expiredCount == st.cookieCount -> PillTone.AMBER
+                        st.hasAuthHint -> PillTone.MINT
+                        st.cookieCount > 0 -> PillTone.CYAN
+                        else -> PillTone.NEUTRAL
+                    }
+                    val label = when {
+                        st.cookieCount > 0 && st.expiredCount == st.cookieCount -> "${st.platform.displayName}: EXP"
+                        st.hasAuthHint -> "${st.platform.displayName}: READY"
+                        st.cookieCount > 0 -> "${st.platform.displayName}: ${st.cookieCount}"
+                        else -> "${st.platform.displayName}: —"
+                    }
+                    StatusPill(text = label, tone = tone)
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+            Text("Sign In & Capture (Your Own Account)", style = MaterialTheme.typography.labelLarge, color = TextSecondary)
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                CookiePlatform.entries.forEach { platform ->
+                    OutlinedButton(
+                        onClick = { capturePlatform = platform },
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("vault_signin_${platform.id}"),
+                        border = BorderStroke(1.dp, NeonIris.copy(alpha = 0.5f)),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = TextPrimary)
+                    ) {
+                        Icon(Icons.Rounded.Login, contentDescription = null, tint = NeonIris, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(platform.displayName, style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+            }
 
             Spacer(modifier = Modifier.height(10.dp))
             SettingsSwitchRow(
@@ -167,7 +281,7 @@ fun VaultSettingsScreen(
             )
 
             Spacer(modifier = Modifier.height(10.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(
                     onClick = { showCookieDialog = true },
                     modifier = Modifier
@@ -177,7 +291,39 @@ fun VaultSettingsScreen(
                     border = BorderStroke(1.dp, NeonIris.copy(alpha = 0.55f)),
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = TextPrimary)
                 ) {
-                    Text("Import / Update")
+                    Text("Paste Cookies", maxLines = 1, style = MaterialTheme.typography.labelMedium)
+                }
+                OutlinedButton(
+                    onClick = {
+                        filePicker.launch(arrayOf("text/plain", "application/json", "text/*", "*/*"))
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("vault_file_import_button"),
+                    border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.45f)),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = ElectricCyan)
+                ) {
+                    Icon(Icons.Rounded.FileOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Import File", maxLines = 1, style = MaterialTheme.typography.labelMedium)
+                }
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = onVerifyVault,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("vault_verify_button"),
+                    border = BorderStroke(1.dp, MintSignal.copy(alpha = 0.45f)),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = MintSignal)
+                ) {
+                    Icon(Icons.Rounded.VerifiedUser, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Verify Vault", maxLines = 1, style = MaterialTheme.typography.labelMedium)
                 }
                 OutlinedButton(
                     onClick = onClearCookies,
@@ -541,47 +687,33 @@ fun VaultSettingsScreen(
     }
 
     if (showCookieDialog) {
-        var cookieDraft by remember { mutableStateOf("") }
-        AlertDialog(
-            onDismissRequest = { showCookieDialog = false },
-            containerColor = SlateGlass,
-            title = { Text("Encrypted Cookie Import", color = TextPrimary) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        "Paste Netscape cookies.txt entries for media you own or have permission to access. Encrypted with Android Keystore AES-256-GCM.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = TextSecondary
-                    )
-                    OutlinedTextField(
-                        value = cookieDraft,
-                        onValueChange = { cookieDraft = it },
-                        placeholder = { Text("# Netscape HTTP Cookie File…", color = TextTertiary) },
-                        minLines = 4,
-                        maxLines = 8,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
+        CookieImportDialog(
+            profileName = settings.vaultProfileName,
+            hasExistingCookies = vaultHealth.entryCount > 0,
+            onSave = onSaveCookies,
+            onDismiss = { showCookieDialog = false }
+        )
+    }
+
+    if (showProfileDialog) {
+        VaultProfileEditDialog(
+            currentName = settings.vaultProfileName,
+            onSaveName = onUpdateProfileName,
+            onDismiss = { showProfileDialog = false }
+        )
+    }
+
+    val activeCapture = capturePlatform
+    if (activeCapture != null) {
+        CookieCaptureDialog(
+            platform = activeCapture,
+            profileName = settings.vaultProfileName,
+            onCaptured = { captured ->
+                capturePlatform = null
+                onMergeCapturedCookies(activeCapture, captured)
             },
-            confirmButton = {
-                TextButton(
-                    enabled = cookieDraft.isNotBlank(),
-                    onClick = {
-                        onSaveCookies(cookieDraft)
-                        showCookieDialog = false
-                    }
-                ) {
-                    Text(
-                        "Encrypt & Save",
-                        color = if (cookieDraft.isNotBlank()) ElectricCyan else TextTertiary
-                    )
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showCookieDialog = false }) {
-                    Text("Cancel", color = TextSecondary)
-                }
-            }
+            onDismiss = { capturePlatform = null },
+            onError = onNotify
         )
     }
 }

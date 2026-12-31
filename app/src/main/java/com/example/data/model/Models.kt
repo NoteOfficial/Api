@@ -150,7 +150,8 @@ data class AppSettings(
     val speedCapKbps: Int = 0,
     val cookieVaultEnabled: Boolean = false,
     val manifestUrl: String = "",
-    val defaultQuality: String = DefaultQualityPreference.BEST_READY.name
+    val defaultQuality: String = DefaultQualityPreference.BEST_READY.name,
+    val vaultProfileName: String = "Fu X Eren"
 )
 
 data class StoragePreflightResult(

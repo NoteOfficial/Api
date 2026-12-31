@@ -20,7 +20,10 @@ object LogSanitizer {
         "(?m)^([^\\s#]+\\t(?:TRUE|FALSE)\\t[^\\t]+\\t(?:TRUE|FALSE)\\t\\d+\\t[^\\t]+\\t)[^\\r\\n]+"
     )
     private val keyValuePattern = Regex(
-        "(?i)\\b(cookie|set-cookie|authorization|x-auth-token|x-api-key|sessionid|csrftoken|access_token|password|secret|apikey|api_key|sid)\\s*([:=])\\s*[^\\s;&\"']+"
+        "(?i)\\b(cookie|set-cookie|authorization|x-auth-token|x-api-key|sessionid|sessionid_ss|csrftoken|access_token|password|secret|apikey|api_key|sid|sapisid|xs|c_user|ttwid)\\s*([:=])\\s*[^\\s;&\"']+"
+    )
+    private val jsonValuePattern = Regex(
+        "(?i)(\"value\"\\s*:\\s*\")[^\"]+(\")"
     )
     private val bearerPattern = Regex(
         "(?i)\\b(bearer\\s+)[A-Za-z0-9\\-._~+/]+=*"
@@ -35,6 +38,7 @@ object LogSanitizer {
     fun mask(raw: String): String {
         var result = raw
         result = netscapeCookiePattern.replace(result) { "${it.groupValues[1]}***REDACTED***" }
+        result = jsonValuePattern.replace(result) { "${it.groupValues[1]}***REDACTED***${it.groupValues[2]}" }
         result = bearerPattern.replace(result) { "${it.groupValues[1]}***REDACTED***" }
         result = keyValuePattern.replace(result) { "${it.groupValues[1]}${it.groupValues[2]}***REDACTED***" }
         result = querySecretPattern.replace(result) { "${it.groupValues[1]}***REDACTED***" }

@@ -40,26 +40,78 @@ class CookieVault(private val context: Context) {
         return generator.generateKey()
     }
 
-    suspend fun saveCookies(rawCookies: String): Result<String> = withContext(Dispatchers.IO) {
+    suspend fun saveCookies(
+        rawCookies: String,
+        defaultDomain: String? = null,
+        mergeWithExisting: Boolean = false
+    ): Result<VaultHealthReport> = withContext(Dispatchers.IO) {
         runCatching {
             val trimmed = rawCookies.trim()
             if (trimmed.isEmpty()) {
                 clear()
-                return@runCatching "Cleared"
+                return@runCatching VaultHealthReport()
             }
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
-            val iv = cipher.iv
-            val ciphertext = cipher.doFinal(trimmed.toByteArray(Charsets.UTF_8))
+            val (detectedFormat, parsedEntries) = CookieFormatter.parseInput(
+                rawInput = trimmed,
+                defaultDomain = defaultDomain
+            )
+            require(parsedEntries.isNotEmpty()) {
+                "No valid cookie entries found. Use Netscape cookies.txt, Cookie-Editor JSON, or select a platform for Cookie header text."
+            }
 
-            vaultFile.outputStream().use { out ->
-                out.write(iv.size)
-                out.write(iv)
-                out.write(ciphertext)
+            val finalNetscape = if (mergeWithExisting) {
+                val current = loadDecryptedCookies().orEmpty()
+                CookieFormatter.mergeNetscape(current, parsedEntries)
+            } else {
+                CookieFormatter.formatNetscape(parsedEntries)
             }
-            val maskedSummary = LogSanitizer.maskCookiePreview(trimmed)
-            LogSanitizer.record("I", "CookieVault", "Encrypted cookie store updated ($maskedSummary)")
-            maskedSummary
+
+            encryptAndPersist(finalNetscape)
+            val report = CookieFormatter.inspectVault(finalNetscape).copy(detectedFormat = detectedFormat)
+            LogSanitizer.record(
+                "I",
+                "CookieVault",
+                "Encrypted cookie store updated via $detectedFormat (${report.summary})"
+            )
+            report
+        }
+    }
+
+    suspend fun mergePlatformCookies(
+        platform: CookiePlatform,
+        incomingEntries: List<NormalizedCookie>
+    ): Result<VaultHealthReport> = withContext(Dispatchers.IO) {
+        runCatching {
+            require(incomingEntries.isNotEmpty()) {
+                "No ${platform.displayName} cookies detected yet. Finish signing in first, then tap Save."
+            }
+            val current = loadDecryptedCookies().orEmpty()
+            val merged = CookieFormatter.mergeNetscape(
+                existingNetscape = current,
+                incomingEntries = incomingEntries,
+                replacePlatform = platform
+            )
+            encryptAndPersist(merged)
+            val report = CookieFormatter.inspectVault(merged).copy(detectedFormat = "In-app ${platform.displayName} sign-in")
+            LogSanitizer.record(
+                "I",
+                "CookieVault",
+                "${platform.displayName} session merged (${report.summary})"
+            )
+            report
+        }
+    }
+
+    private fun encryptAndPersist(plainNetscape: String) {
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+        val iv = cipher.iv
+        val ciphertext = cipher.doFinal(plainNetscape.toByteArray(Charsets.UTF_8))
+
+        vaultFile.outputStream().use { out ->
+            out.write(iv.size)
+            out.write(iv)
+            out.write(ciphertext)
         }
     }
 
@@ -81,11 +133,15 @@ class CookieVault(private val context: Context) {
         }.getOrNull()
     }
 
-    suspend fun getMaskedSummary(): String = withContext(Dispatchers.IO) {
-        if (!vaultFile.exists()) return@withContext "Empty"
-        val plain = loadDecryptedCookies() ?: return@withContext "Locked / unreadable"
-        LogSanitizer.maskCookiePreview(plain)
+    suspend fun getVaultHealth(): VaultHealthReport = withContext(Dispatchers.IO) {
+        if (!vaultFile.exists()) return@withContext VaultHealthReport()
+        val plain = loadDecryptedCookies() ?: return@withContext VaultHealthReport(
+            summary = "Locked / unreadable"
+        )
+        CookieFormatter.inspectVault(plain)
     }
+
+    suspend fun getMaskedSummary(): String = getVaultHealth().summary
 
     fun hasStoredCookies(): Boolean = vaultFile.exists() && vaultFile.length() > 0L
 
@@ -93,18 +149,30 @@ class CookieVault(private val context: Context) {
         if (vaultFile.exists()) {
             vaultFile.delete()
         }
-        LogSanitizer.record("I", "CookieVault", "Encrypted cookie store cleared.")
+        val tmpDir = File(context.cacheDir, "vault_tmp")
+        if (tmpDir.exists()) {
+            tmpDir.listFiles()?.forEach { runCatching { it.delete() } }
+        }
+        LogSanitizer.record("I", "CookieVault", "Encrypted cookie store and temp files cleared.")
     }
 
     /**
-     * Writes a short-lived cookie file inside app-private cache for Chaquopy/yt-dlp execution.
+     * Writes a short-lived Netscape cookie file inside app-private cache for Chaquopy/yt-dlp execution.
      * Caller MUST delete this file inside a finally {} block.
      */
     suspend fun materializeTempCookieFile(): File? = withContext(Dispatchers.IO) {
         val cookies = loadDecryptedCookies() ?: return@withContext null
+        val (_, entries) = CookieFormatter.parseInput(cookies)
+        val normalized = if (entries.isNotEmpty()) CookieFormatter.formatNetscape(entries) else cookies
         val dir = File(context.cacheDir, "vault_tmp").apply { mkdirs() }
         val file = File(dir, "cookies_${System.nanoTime()}.txt")
-        file.writeText(cookies)
+        file.writeText(normalized)
+        runCatching {
+            file.setReadable(false, false)
+            file.setReadable(true, true)
+            file.setWritable(false, false)
+            file.setWritable(true, true)
+        }
         file
     }
 

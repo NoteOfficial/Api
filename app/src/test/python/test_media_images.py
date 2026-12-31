@@ -98,6 +98,22 @@ class MediaImagesExtractorTests(unittest.TestCase):
         self.assertEqual(len(items), 1)
         self.assertIn("a-lg.jpg", items[0]["url"])
 
+    def test_load_cookies_accepts_headerless_netscape_and_httponly(self):
+        import os
+        import tempfile
+
+        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as fh:
+            fh.write(".facebook.com\tTRUE\t/\tTRUE\t1999999999\tc_user\t123456\n")
+            fh.write("#HttpOnly_.facebook.com\tTRUE\t/\tTRUE\t1999999999\txs\tabc_secret\n")
+            path = fh.name
+        try:
+            jar = media_images._load_cookies(path)
+            self.assertIsNotNone(jar)
+            names = {c.name for c in jar}
+            self.assertEqual(names, {"c_user", "xs"})
+        finally:
+            os.unlink(path)
+
 
 if __name__ == "__main__":
     unittest.main()
