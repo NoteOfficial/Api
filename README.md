@@ -21,7 +21,7 @@
 | **JDK** | `21` (Temurin in CI; matches tested local runtime) |
 | **SDK** | `minSdk 24` · `compileSdk 37` · `targetSdk 37` |
 | **ABI Filters** | `arm64-v8a`, `armeabi-v7a` |
-| **Python Bridge** | `app/src/main/python/downloader.py` (Chaquopy template in `gradle/chaquopy.gradle.kts.template`) |
+| **Python Bridge** | Chaquopy `17.2.0` + Python `3.11` + `yt-dlp` + `certifi` enabled directly in `app/build.gradle.kts` (`app/src/main/python/downloader.py`) |
 
 ---
 

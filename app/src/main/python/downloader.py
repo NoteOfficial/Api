@@ -13,10 +13,29 @@ import ipaddress
 import json
 import os
 import re
+import shutil
 import socket
 import time
 from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import urlparse
+
+
+def _ensure_ssl_certs() -> None:
+    """Use bundled certifi CA bundle on Android so HTTPS extraction works reliably."""
+    if os.environ.get("SSL_CERT_FILE"):
+        return
+    try:
+        import certifi  # type: ignore
+
+        ca_path = certifi.where()
+        if ca_path and os.path.isfile(ca_path):
+            os.environ["SSL_CERT_FILE"] = ca_path
+            os.environ.setdefault("REQUESTS_CA_BUNDLE", ca_path)
+    except Exception:
+        pass
+
+
+_ensure_ssl_certs()
 
 DEFAULT_SOCKET_TIMEOUT_SEC = 20
 DEFAULT_RETRIES = 2
@@ -182,6 +201,12 @@ def _import_ytdlp():
         ) from exc
 
 
+def _has_ffmpeg(ffmpeg_location: Optional[str] = None) -> bool:
+    if ffmpeg_location and os.path.exists(ffmpeg_location):
+        return True
+    return bool(shutil.which("ffmpeg"))
+
+
 def _build_base_opts(
     cookie_file: Optional[str] = None,
     max_rate_bytes: Optional[int] = None,
@@ -192,8 +217,9 @@ def _build_base_opts(
         "quiet": True,
         "no_warnings": True,
         "socket_timeout": DEFAULT_SOCKET_TIMEOUT_SEC,
-        "retries": DEFAULT_RETRIES,
-        "fragment_retries": DEFAULT_RETRIES,
+        "retries": 3,
+        "extractor_retries": 3,
+        "fragment_retries": 3,
         "ignoreerrors": False,
         "nocheckcertificate": False,
         "restrictfilenames": True,
@@ -275,7 +301,8 @@ def fetch_info(url: str, cookie_file: Optional[str] = None) -> str:
             requires_merge = has_video and not has_audio
 
             if has_video:
-                label = f"{height}p {ext.upper()}" if height else f"Video {ext.upper()}"
+                suffix = " • Mux" if requires_merge else " • Ready"
+                label = (f"{height}p {ext.upper()}" if height else f"Video {ext.upper()}") + suffix
             else:
                 label = f"Audio {int(abr)}kbps {ext.upper()}" if abr else f"Audio {ext.upper()}"
 
@@ -296,8 +323,28 @@ def fetch_info(url: str, cookie_file: Optional[str] = None) -> str:
                 "requiresMerge": requires_merge,
             })
 
+        # Always guarantee at least one direct muxed option when a site exposes formats weirdly
+        if not formats_out or not any(f["hasVideo"] and f["hasAudio"] for f in formats_out):
+            formats_out.append({
+                "formatId": "best[ext=mp4]/best",
+                "label": "Best Video MP4 • Auto",
+                "ext": "mp4",
+                "height": int(info.get("height") or 0),
+                "bitrateKbps": 0,
+                "estimatedBytes": int(info.get("filesize") or info.get("filesize_approx") or 0),
+                "hasVideo": True,
+                "hasAudio": True,
+                "requiresMerge": False,
+            })
+
+        # Sort ready-to-play combined MP4 formats first so one-tap download works without FFmpeg
         formats_out.sort(
-            key=lambda f: (1 if f["hasVideo"] else 0, f["height"], f["bitrateKbps"]),
+            key=lambda f: (
+                2 if (f["hasVideo"] and f["hasAudio"] and f["ext"] == "mp4") else (1 if (f["hasVideo"] and f["hasAudio"]) else 0),
+                1 if f["hasVideo"] else 0,
+                f["height"],
+                f["bitrateKbps"],
+            ),
             reverse=True,
         )
 
@@ -352,13 +399,17 @@ def download_media(
 
     def _emit(payload: Dict[str, Any], force: bool = False) -> None:
         nonlocal last_emit
-        if callback is None:
+        if callback is None or callback == "":
             return
         now = time.monotonic()
         if force or (now - last_emit) >= PROGRESS_THROTTLE_SEC:
             last_emit = now
+            encoded = json.dumps(payload)
             try:
-                callback(json.dumps(payload))
+                if hasattr(callback, "emit"):
+                    callback.emit(encoded)
+                elif callable(callback):
+                    callback(encoded)
             except Exception:
                 pass
 
@@ -393,34 +444,76 @@ def download_media(
 
     try:
         yt_dlp = _import_ytdlp()
-        selected_format = resolve_format_selector(format_id, requires_merge=requires_merge)
-        opts = _build_base_opts(
+        ffmpeg_available = _has_ffmpeg(ffmpeg_location)
+        base_opts = _build_base_opts(
             cookie_file=cookie_file or None,
             max_rate_bytes=max_rate_bytes,
             ffmpeg_location=ffmpeg_location or None,
         )
-        opts.update({
-            "format": selected_format,
-            "outtmpl": os.path.join(out_dir, "%(title).100s_%(id)s.%(ext)s"),
+        base_opts.update({
             "restrictfilenames": True,
             "continuedl": True,
             "part": True,
             "progress_hooks": [_progress_hook],
-            "merge_output_format": "mp4",
         })
 
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(safe_url, download=True)
-            final_path = ydl.prepare_filename(info)
+        # Without FFmpeg on Android, download separate video & audio streams cleanly so
+        # Kotlin's MediaMuxerProcessor merges them without yt-dlp throwing an FFmpeg error.
+        if requires_merge and not ffmpeg_available and format_id and "+" not in format_id and "/" not in format_id:
+            video_opts = dict(base_opts)
+            video_opts.update({
+                "format": format_id,
+                "outtmpl": os.path.join(out_dir, "%(title).90s_%(id)s_v.%(ext)s"),
+            })
+            with yt_dlp.YoutubeDL(video_opts) as ydl:
+                info = ydl.extract_info(safe_url, download=True)
+                video_part = ydl.prepare_filename(info)
 
-        # Resolve merged output file if extension changed to .mp4
-        if not os.path.isfile(final_path):
-            stem, _ = os.path.splitext(final_path)
-            candidate_mp4 = f"{stem}.mp4"
-            if os.path.isfile(candidate_mp4):
-                final_path = candidate_mp4
+            audio_opts = dict(base_opts)
+            audio_opts.update({
+                "format": "bestaudio[ext=m4a]/bestaudio",
+                "outtmpl": os.path.join(out_dir, "%(title).90s_%(id)s_a.%(ext)s"),
+            })
+            with yt_dlp.YoutubeDL(audio_opts) as ydl:
+                audio_info = ydl.extract_info(safe_url, download=True)
+                audio_part = ydl.prepare_filename(audio_info)
 
-        # If FFmpeg was absent and yt-dlp left separate video+audio files, expose them for Android MediaMuxer
+            if os.path.isfile(video_part) and os.path.isfile(audio_part):
+                return json.dumps({
+                    "ok": True,
+                    "filePath": "",
+                    "videoPath": video_part,
+                    "audioPath": audio_part,
+                    "title": sanitize_filename((info or {}).get("title") or "FluxFetch Media"),
+                    "ext": "mp4",
+                    "bytesWritten": os.path.getsize(video_part) + os.path.getsize(audio_part),
+                    "sourceName": str((info or {}).get("extractor_key") or "Web"),
+                    "engineVersion": get_engine_version(),
+                })
+            final_path = video_part if os.path.isfile(video_part) else ""
+        else:
+            selected_format = resolve_format_selector(format_id, requires_merge=requires_merge and ffmpeg_available)
+            if not ffmpeg_available and ("+" in selected_format):
+                selected_format = "best[ext=mp4]/best"
+
+            opts = dict(base_opts)
+            opts.update({
+                "format": selected_format,
+                "outtmpl": os.path.join(out_dir, "%(title).100s_%(id)s.%(ext)s"),
+            })
+            if ffmpeg_available:
+                opts["merge_output_format"] = "mp4"
+
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(safe_url, download=True)
+                final_path = ydl.prepare_filename(info)
+
+            if not os.path.isfile(final_path):
+                stem, _ = os.path.splitext(final_path)
+                candidate_mp4 = f"{stem}.mp4"
+                if os.path.isfile(candidate_mp4):
+                    final_path = candidate_mp4
+
         video_part = None
         audio_part = None
         if not os.path.isfile(final_path) and len(downloaded_parts) >= 2:

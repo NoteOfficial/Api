@@ -21,7 +21,7 @@ class AppContainer(context: Context) {
     val settingsRepository = SettingsRepository(appContext)
     val storagePreflight = StoragePreflight(appContext)
     val cookieVault = CookieVault(appContext)
-    val extractionEngine = HybridExtractionEngine()
+    val extractionEngine = HybridExtractionEngine(appContext = appContext)
     val mediaMuxerProcessor = MediaMuxerProcessor()
     val deviceGuardMonitor = DeviceGuardMonitor(appContext)
     val downloadRepository = DownloadRepository(
@@ -47,6 +47,7 @@ class FluxFetchApp : Application() {
         container = AppContainer(this)
         appScope.launch {
             container.downloadRepository.performStartupRecovery()
+            container.downloadRepository.refreshEngineStatus()
         }
     }
 }

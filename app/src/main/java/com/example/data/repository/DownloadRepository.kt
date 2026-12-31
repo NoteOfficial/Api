@@ -81,11 +81,11 @@ class DownloadRepository(
     private val _compatibilityStatus = MutableStateFlow(
         CompatibilityStatus(
             bundledEngine = engine.engineName,
-            ytDlpVersion = engine.ytDlpVersion,
+            ytDlpVersion = if (engine.isChaquopyAvailable) "loading..." else "not-bundled",
             summary = if (engine.isChaquopyAvailable) {
-                "Chaquopy + yt-dlp embedded and ready."
+                "Initializing Chaquopy + yt-dlp..."
             } else {
-                "Direct HTTP + MediaStore ready. Bundle Chaquopy + yt-dlp via GitHub Actions CI for site extractors."
+                "Direct HTTP + MediaStore ready. Bundle Chaquopy + yt-dlp for site extractors."
             }
         )
     )
@@ -264,6 +264,11 @@ class DownloadRepository(
         val status = engine.checkCompatibility(manifestUrl)
         _compatibilityStatus.value = status
         return status
+    }
+
+    suspend fun refreshEngineStatus() {
+        val settings = settingsFlow.first()
+        _compatibilityStatus.value = engine.checkCompatibility(settings.manifestUrl)
     }
 
     fun scheduleNext() {

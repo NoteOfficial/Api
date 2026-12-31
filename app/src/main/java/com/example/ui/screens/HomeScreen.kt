@@ -441,7 +441,11 @@ fun HomeScreen(
             }
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = "Preview runtime uses Direct HTTP streaming + Android MediaStore export. Social-platform extraction runs via the bundled downloader.py Chaquopy + yt-dlp bridge when built with the included GitHub Actions workflow.",
+                text = if (isChaquopyBundled) {
+                    "Chaquopy + yt-dlp is bundled in this build for YouTube, TikTok, and supported public links. Transfers stay in private storage and export cleanly via MediaStore (Movies/Music)."
+                } else {
+                    "Direct HTTP streaming + Android MediaStore export active. Build with Chaquopy enabled to extract social-platform links."
+                },
                 style = MaterialTheme.typography.bodyMedium,
                 color = TextSecondary
             )

@@ -1,7 +1,10 @@
 package com.example.data.engine
 
+import android.content.Context
 import android.net.Uri
 import android.webkit.MimeTypeMap
+import com.chaquo.python.Python
+import com.chaquo.python.android.AndroidPlatform
 import com.example.data.model.CompatibilityStatus
 import com.example.data.model.DownloadStatus
 import com.example.data.model.FluxErrorCode
@@ -11,6 +14,7 @@ import com.example.data.security.LogSanitizer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
@@ -74,33 +78,53 @@ interface ExtractionEngine {
     suspend fun checkCompatibility(manifestUrl: String): CompatibilityStatus
 }
 
+class ChaquopyProgressBridge(
+    private val onEvent: (String) -> Unit
+) {
+    fun emit(jsonPayload: String) {
+        onEvent(jsonPayload)
+    }
+}
+
 class HybridExtractionEngine(
+    private val appContext: Context? = null,
     private val httpClient: OkHttpClient = defaultOkHttpClient()
 ) : ExtractionEngine {
 
-    private val chaquopyAvailable: Boolean by lazy {
-        runCatching {
-            Class.forName("com.chaquo.python.Python")
+    private val startLock = Any()
+
+    private fun ensurePythonStarted(): Boolean {
+        val ctx = appContext ?: return false
+        return try {
+            synchronized(startLock) {
+                if (!Python.isStarted()) {
+                    Python.start(AndroidPlatform(ctx))
+                }
+            }
             true
-        }.getOrDefault(false)
+        } catch (t: Throwable) {
+            LogSanitizer.record("W", "Chaquopy", "Python start unavailable: ${LogSanitizer.mask(t.message.orEmpty())}")
+            false
+        }
     }
 
     override val isChaquopyAvailable: Boolean
-        get() = chaquopyAvailable
+        get() = appContext != null && runCatching {
+            Class.forName("com.chaquo.python.Python")
+            true
+        }.getOrDefault(false)
 
     override val engineName: String
-        get() = if (chaquopyAvailable) "Chaquopy + yt-dlp" else "Direct HTTP + MediaStore"
+        get() = if (isChaquopyAvailable) "Chaquopy + yt-dlp" else "Direct HTTP + MediaStore"
 
     override val ytDlpVersion: String
-        get() = if (chaquopyAvailable) {
+        get() = if (ensurePythonStarted()) {
             runCatching {
-                val pyClass = Class.forName("com.chaquo.python.Python")
-                val py = pyClass.getMethod("getInstance").invoke(null)
-                val mod = pyClass.getMethod("getModule", String::class.java).invoke(py, "downloader")
-                val ver = mod.javaClass.getMethod("callAttr", String::class.java, Array<Any>::class.java)
-                    .invoke(mod, "get_engine_version", emptyArray<Any>())
-                ver?.toString() ?: "unknown"
+                val mod = Python.getInstance().getModule("downloader")
+                mod.callAttr("get_engine_version").toString()
             }.getOrDefault("unavailable")
+        } else if (isChaquopyAvailable) {
+            "initializing"
         } else {
             "CI build only"
         }
@@ -110,7 +134,7 @@ class HybridExtractionEngine(
             runCatching {
                 val safeUrl = normalizeUrlForDedupe(validatePublicUrl(url))
 
-                if (chaquopyAvailable) {
+                if (!isLikelyDirectMediaUrl(safeUrl) && ensurePythonStarted()) {
                     val json = invokeChaquopyFetchInfo(safeUrl, cookieFile)
                     if (json != null) {
                         val obj = JSONObject(json)
@@ -146,7 +170,7 @@ class HybridExtractionEngine(
         runCatching {
             val safeUrl = normalizeUrlForDedupe(validatePublicUrl(url))
 
-            if (chaquopyAvailable && !isLikelyDirectMediaUrl(safeUrl)) {
+            if (!isLikelyDirectMediaUrl(safeUrl) && ensurePythonStarted()) {
                 val json = invokeChaquopyDownload(
                     url = safeUrl,
                     outDir = outDir.absolutePath,
@@ -154,7 +178,8 @@ class HybridExtractionEngine(
                     cookieFile = cookieFile,
                     maxRateBytes = if (speedCapKbps > 0) speedCapKbps * 1024L else 0L,
                     cancelFlagPath = cancelFlagFile?.absolutePath ?: "",
-                    requiresMerge = requiresMerge
+                    requiresMerge = requiresMerge,
+                    onProgress = onProgress
                 ) ?: throw FluxEngineException(
                     FluxErrorCode.ENGINE_OUTDATED,
                     "Embedded yt-dlp bridge returned no response for this link."
@@ -191,10 +216,10 @@ class HybridExtractionEngine(
                 )
             }
 
-            if (!chaquopyAvailable && !isLikelyDirectMediaUrl(safeUrl)) {
+            if (!isChaquopyAvailable && !isLikelyDirectMediaUrl(safeUrl)) {
                 throw FluxEngineException(
                     FluxErrorCode.ENGINE_OUTDATED,
-                    "This webpage requires the Chaquopy + yt-dlp CI build. Direct media URLs (.mp4, .m4a, .mp3, .webm) work directly here."
+                    "This webpage requires the Chaquopy + yt-dlp build. Direct media URLs (.mp4, .m4a, .mp3, .webm) work directly here."
                 )
             }
 
@@ -213,15 +238,16 @@ class HybridExtractionEngine(
     override suspend fun checkCompatibility(manifestUrl: String): CompatibilityStatus =
         withContext(Dispatchers.IO) {
             val now = System.currentTimeMillis()
+            val activeVersion = ytDlpVersion
             if (manifestUrl.isBlank()) {
                 return@withContext CompatibilityStatus(
                     bundledEngine = engineName,
-                    ytDlpVersion = ytDlpVersion,
+                    ytDlpVersion = activeVersion,
                     lastCheckedMs = now,
-                    summary = if (chaquopyAvailable) {
-                        "Chaquopy bridge active. Add a remote compatibility manifest URL to check updates."
+                    summary = if (isChaquopyAvailable) {
+                        "Chaquopy + yt-dlp $activeVersion active. Add a manifest URL to track remote updates."
                     } else {
-                        "Direct HTTP + MediaStore active. Build via GitHub Actions to bundle Chaquopy + yt-dlp."
+                        "Direct HTTP + MediaStore active. Build with Chaquopy enabled to extract social links."
                     },
                     isRemoteReachable = null
                 )
@@ -551,12 +577,8 @@ class HybridExtractionEngine(
 
     private fun invokeChaquopyFetchInfo(url: String, cookieFile: File?): String? {
         return runCatching {
-            val pyClass = Class.forName("com.chaquo.python.Python")
-            val py = pyClass.getMethod("getInstance").invoke(null)
-            val mod = pyClass.getMethod("getModule", String::class.java).invoke(py, "downloader")
-            val result = mod.javaClass.getMethod("callAttr", String::class.java, Array<Any>::class.java)
-                .invoke(mod, "fetch_info", arrayOf<Any>(url, cookieFile?.absolutePath ?: ""))
-            result?.toString()
+            val mod = Python.getInstance().getModule("downloader")
+            mod.callAttr("fetch_info", url, cookieFile?.absolutePath ?: "").toString()
         }.onFailure {
             LogSanitizer.record("W", "Chaquopy", "fetch_info failed: ${LogSanitizer.mask(it.message.orEmpty())}")
         }.getOrNull()
@@ -569,26 +591,38 @@ class HybridExtractionEngine(
         cookieFile: File?,
         maxRateBytes: Long,
         cancelFlagPath: String,
-        requiresMerge: Boolean
+        requiresMerge: Boolean,
+        onProgress: suspend (EngineProgress) -> Unit
     ): String? {
+        val bridge = ChaquopyProgressBridge { jsonStr ->
+            runCatching {
+                val p = JSONObject(jsonStr)
+                val stateName = p.optString("state", DownloadStatus.DOWNLOADING.name)
+                val status = runCatching { DownloadStatus.valueOf(stateName) }.getOrDefault(DownloadStatus.DOWNLOADING)
+                val progress = EngineProgress(
+                    status = status,
+                    downloadedBytes = p.optLong("downloadedBytes", 0L),
+                    totalBytes = p.optLong("totalBytes", 0L),
+                    progress = p.optDouble("progress", 0.0).toFloat().coerceIn(0f, 1f),
+                    speedBytesPerSec = p.optDouble("speedBytesPerSec", 0.0),
+                    etaSeconds = p.optInt("etaSeconds", -1)
+                )
+                runBlocking { onProgress(progress) }
+            }
+        }
         return runCatching {
-            val pyClass = Class.forName("com.chaquo.python.Python")
-            val py = pyClass.getMethod("getInstance").invoke(null)
-            val mod = pyClass.getMethod("getModule", String::class.java).invoke(py, "downloader")
-            // Matches downloader.py signature: (url, out_dir, format_id, callback, cookie_file, max_rate_bytes, cancel_flag_path, requires_merge)
-            val args = arrayOf<Any>(
+            val mod = Python.getInstance().getModule("downloader")
+            mod.callAttr(
+                "download_media",
                 url,
                 outDir,
                 formatId,
-                "",
+                bridge,
                 cookieFile?.absolutePath ?: "",
                 maxRateBytes,
                 cancelFlagPath,
                 requiresMerge
-            )
-            val result = mod.javaClass.getMethod("callAttr", String::class.java, Array<Any>::class.java)
-                .invoke(mod, "download_media", args)
-            result?.toString()
+            ).toString()
         }.onFailure {
             LogSanitizer.record("W", "Chaquopy", "download_media failed: ${LogSanitizer.mask(it.message.orEmpty())}")
         }.getOrNull()

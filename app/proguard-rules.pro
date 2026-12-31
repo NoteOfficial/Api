@@ -19,3 +19,10 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+# Chaquopy + FluxFetch Python progress bridge
+-keep class com.chaquo.python.** { *; }
+-keep class com.example.data.engine.ChaquopyProgressBridge {
+    public void emit(java.lang.String);
+}
+
