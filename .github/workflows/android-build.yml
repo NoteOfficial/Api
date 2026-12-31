@@ -67,7 +67,7 @@ jobs:
           PY
 
       - name: Set up JDK 21 (matches tested Gradle 9.3 / AGP 9.1 environment)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
@@ -76,7 +76,6 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          cache: "pip"
 
       - name: Cache Chaquopy / pip wheels
         uses: actions/cache@v4
@@ -99,7 +98,7 @@ jobs:
           fi
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
 
       - name: Set up Gradle & restore cache
         uses: gradle/actions/setup-gradle@v4
@@ -125,7 +124,7 @@ jobs:
         run: |
           for MOD in ${{ steps.detect.outputs.modules }}; do
             echo "::group::Testing ${MOD}"
-            ./gradlew "${MOD}:testDebugUnitTest" --no-daemon
+            ./gradlew "${MOD}:testDebugUnitTest" --no-daemon --stacktrace
             echo "::endgroup::"
           done
 
@@ -150,7 +149,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/apks/debug"
           for MOD in ${{ steps.detect.outputs.modules }}; do
             echo "::group::Building Debug APK for ${MOD}"
-            ./gradlew "${MOD}:assembleDebug" --no-daemon
+            ./gradlew "${MOD}:assembleDebug" --no-daemon --stacktrace
             echo "::endgroup::"
           done
           find . -path "*/build/outputs/apk/debug/*.apk" -type f -exec cp {} "$RUNNER_TEMP/apks/debug/" \;
@@ -227,7 +226,7 @@ jobs:
             export KEY_PASSWORD="$TEMP_PASS"
 
             for MOD in ${{ steps.detect.outputs.modules }}; do
-              ./gradlew "${MOD}:assembleRelease" --no-daemon
+              ./gradlew "${MOD}:assembleRelease" --no-daemon --stacktrace
             done
 
             find . -path "*/build/outputs/apk/release/*.apk" -type f -print0 | while IFS= read -r -d '' RAW_APK; do
